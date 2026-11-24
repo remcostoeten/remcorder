@@ -1,7 +1,6 @@
 package recorder
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -100,7 +99,7 @@ type Recorder struct {
 	discarding         bool
 	keystrokes         bool
 	keystrokeHold      float64
-	stderr             bytes.Buffer
+	stderr             *tailBuffer
 	stateListener      func(State)
 	selectCmd          *exec.Cmd
 	selectionReady     bool
@@ -192,6 +191,7 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		"-k", config.Codec,
 		"-q", config.Quality,
 		"-cursor", yesNo(config.Cursor),
+		"-v", "no",
 	}
 	if config.Capture == CaptureRegion {
 		args = append(args, "-region", strings.TrimSpace(config.Region))
@@ -212,10 +212,10 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 	}
 	args = append(args, "-c", containerFor(config.Codec), "-o", output)
 
-	r.stderr.Reset()
+	r.stderr = &tailBuffer{}
 	cmd := exec.Command(r.binary, args...)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = &r.stderr
+	cmd.Stderr = r.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		r.lastError = err.Error()

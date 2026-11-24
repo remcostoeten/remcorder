@@ -38,13 +38,8 @@ Branch from `daddy` and keep each PR about one change. Explain the problem,
 what changes for the user, and how you checked it. Include a screenshot for
 visible UI changes and mention the desktop/compositor you tested on.
 
-Run `make check` before submitting. For changes to annotations, also run:
-
-```sh
-cmake -S . -B build -DREMCORDER_BUILD_TESTS=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
+Run `make check` before submitting. It runs the Go tests, builds the app, runs
+the Qt tests and lints the QML.
 
 Follow the surrounding code style. Use names and structure to explain code;
 reserve comments for workarounds and public helper documentation. Don't leave

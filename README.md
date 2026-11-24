@@ -121,7 +121,7 @@ The native app has its own recording overlays. Enable `remcorder-overlay.service
 Development needs the toolchain listed under [From source](#from-source).
 
 ```sh
-make check # Go tests, go vet, the Qt release build and QML lint
+make check # Go tests, go vet, the Qt build and tests, and QML lint
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the source layout and development setup, and [docs/releasing.md](docs/releasing.md) for releases and artwork.

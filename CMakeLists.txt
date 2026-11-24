@@ -170,5 +170,6 @@ if(REMCORDER_BUILD_TESTS)
     target_include_directories(annotation-tests PRIVATE app)
     target_link_libraries(annotation-tests PRIVATE Qt6::Test Qt6::Quick)
     add_test(NAME annotations COMMAND annotation-tests)
-    set_tests_properties(annotations PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_tests_properties(annotations PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 endif()

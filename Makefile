@@ -15,13 +15,15 @@ gui: ## Build the Qt GUI only
 	cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 	cmake --build build
 
-check: ## Run Go tests/vet, build the GUI, and lint QML
+check: ## Run Go tests/vet, build and test the GUI, and lint QML
 	$(STEP) "Testing Go packages"
 	@go test ./...
 	@go vet ./...
 	$(STEP) "Building the GUI"
-	@cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+	@cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DREMCORDER_BUILD_TESTS=ON
 	@cmake --build build
+	$(STEP) "Testing the GUI"
+	@ctest --test-dir build --output-on-failure
 	$(STEP) "Linting QML"
 	@$(QMLLINT) app/qml/Main.qml app/qml/RegionSelector.qml
 	@$(QMLLINT) overlay/main.qml overlay/KeystrokeOverlay.qml

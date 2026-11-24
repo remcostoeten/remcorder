@@ -2116,6 +2116,9 @@ QString RecorderBackend::pulseSourceName() const
 
 QString RecorderBackend::socketPath() const
 {
+    const QString override = qEnvironmentVariable("REMCORDER_SOCKET");
+    if (!override.isEmpty())
+        return override;
     QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (runtime.isEmpty())
         runtime = QDir::tempPath() + QStringLiteral("/remcorder-%1").arg(getuid());
