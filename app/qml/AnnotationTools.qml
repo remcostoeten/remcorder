@@ -10,6 +10,9 @@ Item {
     property alias penEnabled: preferences.penEnabled
     property alias holdSeconds: preferences.holdSeconds
     property alias reducedMotion: preferences.reducedMotion
+    property alias penColor: preferences.penColor
+    property Window clickThroughWindow: null
+    readonly property var penColors: ["#FF6257", "#FFBE45", "#F9EF69", "#58D68D", "#5EA8FF", "#BC8CFF", "#FFFFFF"]
 
     Settings {
         id: preferences
@@ -53,6 +56,35 @@ Item {
             Component.onCompleted: {
                 windowChrome.pinAbove(overlay, WindowChrome.AnchorTop | WindowChrome.AnchorLeft, 0, 0, 0, 0)
                 ready = true
+                syncInputHoles()
+            }
+
+            function syncInputHoles() {
+                const target = tools.clickThroughWindow
+                if (!annotationInput.active || !target || !target.visible) {
+                    windowChrome.setInputHoles(overlay, [])
+                    return
+                }
+                const rect = windowChrome.overlayRect(target)
+                windowChrome.setInputHoles(overlay, [Qt.rect(rect.x - modelData.virtualX, rect.y - modelData.virtualY,
+                                                             rect.width, rect.height)])
+            }
+
+            Connections {
+                target: tools.clickThroughWindow
+                ignoreUnknownSignals: true
+                function onVisibleChanged() { overlay.syncInputHoles() }
+                function onWidthChanged() { overlay.syncInputHoles() }
+                function onHeightChanged() { overlay.syncInputHoles() }
+                function onScreenChanged() { overlay.syncInputHoles() }
+            }
+
+            Connections {
+                target: windowChrome
+                function onOverlayMoved(window) {
+                    if (window === tools.clickThroughWindow)
+                        overlay.syncInputHoles()
+                }
             }
 
             function openPalette(px, py) {
@@ -66,6 +98,7 @@ Item {
             Connections {
                 target: annotationInput
                 function onActiveChanged() {
+                    overlay.syncInputHoles()
                     if (!annotationInput.active) {
                         canvas.finish()
                         penMenu.visible = false
@@ -172,7 +205,7 @@ Item {
                     RowLayout {
                         spacing: 6
                         Repeater {
-                            model: ["#FF6257", "#FFBE45", "#F9EF69", "#58D68D", "#5EA8FF", "#BC8CFF", "#FFFFFF"]
+                            model: tools.penColors
                             delegate: AbstractButton {
                                 required property string modelData
                                 objectName: "penColor" + modelData

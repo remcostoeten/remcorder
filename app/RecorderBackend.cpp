@@ -824,14 +824,14 @@ void RecorderBackend::beginRecording()
     if (m_microphoneEnabled)
         audio << m_inputDevice;
 
-    QString codec = QStringLiteral("h264");
+    QString codec = QStringLiteral("vp9");
     QString quality = QStringLiteral("very_high");
     int fps = 60;
     if (m_qualityPreset == QStringLiteral("crisp")) {
-        codec = QStringLiteral("hevc");
+        codec = QStringLiteral("vp9");
         quality = QStringLiteral("ultra");
     } else if (m_qualityPreset == QStringLiteral("compact")) {
-        codec = QStringLiteral("hevc");
+        codec = QStringLiteral("vp9");
         quality = QStringLiteral("high");
         fps = 30;
     }

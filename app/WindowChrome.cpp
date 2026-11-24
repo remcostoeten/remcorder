@@ -5,6 +5,7 @@
 #include <QMouseEvent>
 #include <QRectF>
 #include <QRegion>
+#include <QScreen>
 #include <QVariant>
 
 #ifdef REMCORDER_HAVE_LAYERSHELLQT
@@ -90,6 +91,17 @@ bool WindowChrome::isPinned(QQuickWindow *window) const
     return m_pinned.contains(window);
 }
 
+void WindowChrome::followScreen(QQuickWindow *overlay, QQuickWindow *reference)
+{
+    if (!overlay || !reference || !reference->screen())
+        return;
+    overlay->setScreen(reference->screen());
+#ifdef REMCORDER_LAYERSHELL_HAS_SET_SCREEN
+    if (m_pinned.contains(overlay))
+        LayerShellQt::Window::get(overlay)->setScreen(reference->screen());
+#endif
+}
+
 void WindowChrome::applyMargins(QQuickWindow *window, const Pinned &pinned)
 {
 #ifdef REMCORDER_HAVE_LAYERSHELLQT
@@ -100,9 +112,9 @@ void WindowChrome::applyMargins(QQuickWindow *window, const Pinned &pinned)
     // when nothing in the scene changed, so force a repaint.
     window->update();
 #else
-    Q_UNUSED(window)
     Q_UNUSED(pinned)
 #endif
+    emit overlayMoved(window);
 }
 
 void WindowChrome::startMove(QQuickWindow *window)
@@ -212,4 +224,41 @@ void WindowChrome::setInputRects(QQuickWindow *window, const QVariantList &rects
     for (const QVariant &value : rects)
         region += value.toRectF().toAlignedRect();
     window->setMask(region);
+}
+
+void WindowChrome::setInputHoles(QQuickWindow *window, const QVariantList &rects)
+{
+    if (!window)
+        return;
+    if (rects.isEmpty()) {
+        window->setMask(QRegion());
+        return;
+    }
+    QRegion region(0, 0, window->width(), window->height());
+    for (const QVariant &value : rects)
+        region -= value.toRectF().toAlignedRect();
+    window->setMask(region);
+}
+
+QRectF WindowChrome::overlayRect(QQuickWindow *window) const
+{
+    if (!window)
+        return QRectF();
+    const auto it = m_pinned.constFind(window);
+    const QScreen *screen = window->screen();
+    if (it == m_pinned.constEnd() || !screen)
+        return window->geometry();
+    const QRect area = screen->geometry();
+    const QSizeF size = window->size();
+    qreal x = area.left() + (area.width() - size.width()) / 2;
+    qreal y = area.top() + (area.height() - size.height()) / 2;
+    if (it->anchors & AnchorLeft)
+        x = area.left() + it->margins.left();
+    else if (it->anchors & AnchorRight)
+        x = area.right() + 1 - it->margins.right() - size.width();
+    if (it->anchors & AnchorTop)
+        y = area.top() + it->margins.top();
+    else if (it->anchors & AnchorBottom)
+        y = area.bottom() + 1 - it->margins.bottom() - size.height();
+    return QRectF(QPointF(x, y), size);
 }

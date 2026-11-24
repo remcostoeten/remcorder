@@ -40,12 +40,15 @@ sample ping.
 
 The native app's **Annotation pen** works while Remcorder is open, including in
 the tray. **Double-tap left Shift within 350ms** to enter drawing mode, then drag
-with the left mouse button to draw. Double-tap left Shift again to return pointer input to the desktop;
-the drawings remain visible and click through.
+with the left mouse button to draw. The recording pill stays clickable while
+drawing; everything else receives no pointer input. Double-tap left Shift again
+to return pointer input to the desktop; the drawings remain visible and click
+through.
 
-In drawing mode, **double right-click within 350ms** to open the
-color palette. Choose a swatch, or **scroll up/down** while the palette is open
-to increase/decrease the width (1–40px). Leaving drawing mode closes the palette.
+Pick a **Pen color** in Overlay settings, or in drawing mode **double
+right-click within 350ms** to open the color palette. Choose a swatch, or
+**scroll up/down** while the palette is open to increase/decrease the width
+(1–40px). Leaving drawing mode closes the palette.
 Shift used with typing does not count; other keyboard keys leave drawing mode.
 
 Set **Drawings stay (seconds)** in Overlay settings, or **Visible for** in the
@@ -180,7 +183,7 @@ these defaults per recording. Available daemon options:
 -region 1280x720+320+180
 -fps 60
 -audio default_output
--codec h264|hevc|av1
+-codec vp9|vp8|h264|hevc|av1
 -quality medium|high|very_high|ultra
 -output-dir /path/to/recordings
 -cursor=true|false

@@ -123,9 +123,16 @@ if(LayerShellQt_FOUND)
         #include <LayerShellQt/Window>
         int main() { static_cast<LayerShellQt::Window *>(nullptr)->setActivateOnShow(false); }
     " REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
-    unset(CMAKE_REQUIRED_LIBRARIES)
     if(REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
         target_compile_definitions(remcorder PRIVATE REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
+    endif()
+    check_cxx_source_compiles("
+        #include <LayerShellQt/Window>
+        int main() { static_cast<LayerShellQt::Window *>(nullptr)->setScreen(nullptr); }
+    " REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
+        target_compile_definitions(remcorder PRIVATE REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
     endif()
 
     message(STATUS "LayerShellQt found: overlays pinned above other windows on Wayland")

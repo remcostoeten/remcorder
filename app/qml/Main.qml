@@ -51,6 +51,7 @@ ApplicationWindow {
     onLiveChanged: {
         if (live) {
             restoreOnStop = root.visible
+            windowChrome.followScreen(pill, root)
             root.hide()
             pill.show()
         } else {
@@ -105,7 +106,7 @@ ApplicationWindow {
 
     RecordingPill { id: pill }
 
-    AnnotationTools { id: annotations }
+    AnnotationTools { id: annotations; clickThroughWindow: pill }
 
     KeystrokeWindow {
         visible: pill.visible && !pill.counting && backend.showKeystrokes
@@ -263,6 +264,7 @@ ApplicationWindow {
             color: "#1B1910"
             border.width: 1
             border.color: "#3A3520"
+            clip: true
 
             RowLayout {
                 anchors.fill: parent
@@ -282,6 +284,7 @@ ApplicationWindow {
                     color: "#E4DCB4"
                     font.family: Theme.sans
                     font.pixelSize: 12
+                    maximumLineCount: 1
                     elide: Text.ElideRight
 
                     ToolTip.visible: errorHover.hovered
@@ -475,10 +478,16 @@ ApplicationWindow {
                 && !backend.choosingSource
                 && !backend.awaitingFirstFrame
                 && !regionMissing
-            glyph: root.busy || backend.choosingSource ? "" : "record"
-            tint: root.busy ? Theme.focusBlue : Theme.signal
+            glyph: root.busy || backend.choosingSource || backend.countingDown
+                ? ""
+                : backend.recording ? "stop" : "record"
+            tint: root.busy || backend.countingDown ? Theme.focusBlue : Theme.signal
             text: backend.processingTrim
                 ? "Exporting trim…  " + backend.trimProgress + "%"
+                : backend.countingDown
+                ? "Starting in " + backend.countdownRemaining + "s · Cancel"
+                : backend.recording && !backend.awaitingFirstFrame
+                ? "Stop recording · " + backend.formatDuration(backend.durationSeconds)
                 : backend.choosingSource
                 ? "Waiting for your pick…"
                 : backend.awaitingFirstFrame
@@ -488,7 +497,7 @@ ApplicationWindow {
                 : backend.startDelaySeconds > 0
                 ? "Start recording in " + backend.startDelaySeconds + "s"
                 : "Start recording"
-            onClicked: backend.startRecording()
+            onClicked: backend.recording ? backend.stopRecording() : backend.startRecording()
         }
 
         SavedRecordingCard {
@@ -943,7 +952,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         text: annotations.penEnabled && annotationInput.error.length > 0
                             ? annotationInput.error
-                            : "Double-tap left Shift to toggle drawing. Double right-click for colors; scroll for size."
+                            : "Double-tap left Shift to toggle drawing. Double right-click while drawing for colors; scroll for size."
                         color: annotationInput.error.length > 0 ? Theme.amber : Theme.inkFaint
                         font.family: Theme.sans
                         font.pixelSize: 11
@@ -953,6 +962,36 @@ ApplicationWindow {
                 ModernSwitch {
                     checked: annotations.penEnabled
                     onToggled: annotations.penEnabled = checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: annotations.penEnabled
+                spacing: 8
+                Text {
+                    Layout.fillWidth: true
+                    text: "Pen color"
+                    color: Theme.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+                Repeater {
+                    model: annotations.penColors
+                    delegate: AbstractButton {
+                        required property string modelData
+                        objectName: "settingsPenColor" + modelData
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        Accessible.name: "Pen color " + modelData
+                        onClicked: annotations.penColor = modelData
+                        background: Rectangle {
+                            radius: 11
+                            color: parent.modelData
+                            border.width: annotations.penColor.toString() === parent.modelData.toLowerCase() ? 2 : 0
+                            border.color: Theme.focusInk
+                        }
+                    }
                 }
             }
 
@@ -1022,6 +1061,54 @@ ApplicationWindow {
                 ModernSwitch {
                     checked: backend.webcamEnabled
                     onToggled: backend.webcamEnabled = checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: backend.webcamEnabled
+
+                Text {
+                    text: "Camera"
+                    color: Theme.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+
+                DeviceCombo {
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+                    visible: cameras.videoInputs.length > 0
+                    textRole: "description"
+                    valueRole: "id"
+                    model: cameras.videoInputs
+                    currentIndex: {
+                        const inputs = cameras.videoInputs
+                        const wanted = backend.webcamDevice.length > 0
+                            ? backend.webcamDevice
+                            : cameras.defaultVideoInput.id
+                        for (let i = 0; i < inputs.length; ++i) {
+                            if (inputs[i].id === wanted)
+                                return i
+                        }
+                        for (let i = 0; i < inputs.length; ++i) {
+                            if (inputs[i].id === cameras.defaultVideoInput.id)
+                                return i
+                        }
+                        return 0
+                    }
+                    onActivated: backend.webcamDevice = String(currentValue)
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: cameras.videoInputs.length === 0
+                    text: "No camera detected"
+                    horizontalAlignment: Text.AlignRight
+                    color: Theme.inkFaint
+                    font.family: Theme.sans
+                    font.pixelSize: 12
                 }
             }
 
@@ -1164,36 +1251,6 @@ ApplicationWindow {
                     onToggled: backend.webcamMirrored = checked
                 }
             }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                visible: backend.webcamEnabled && cameras.videoInputs.length > 1
-
-                Text {
-                    text: "Camera"
-                    color: Theme.inkDim
-                    font.family: Theme.sans
-                    font.pixelSize: 12
-                }
-
-                DeviceCombo {
-                    Layout.fillWidth: true
-                    implicitHeight: 32
-                    textRole: "description"
-                    valueRole: "id"
-                    model: cameras.videoInputs
-                    currentIndex: {
-                        const inputs = cameras.videoInputs
-                        for (let i = 0; i < inputs.length; ++i) {
-                            if (inputs[i].id === backend.webcamDevice)
-                                return i
-                        }
-                        return 0
-                    }
-                    onActivated: backend.webcamDevice = String(currentValue)
-                }
-            }
         }
     }
 
@@ -1235,10 +1292,10 @@ ApplicationWindow {
             Text {
                 Layout.fillWidth: true
                 text: backend.qualityPreset === "crisp"
-                    ? "HEVC · 60 FPS · maximum detail"
+                    ? "60 FPS · maximum detail"
                     : backend.qualityPreset === "compact"
-                        ? "HEVC · 30 FPS · smaller files"
-                        : "H.264 · 60 FPS · broad compatibility"
+                        ? "30 FPS · smaller files"
+                        : "60 FPS · balanced size and detail"
                 color: Theme.inkDim
                 font.family: Theme.mono
                 font.pixelSize: 11

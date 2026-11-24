@@ -42,7 +42,7 @@ func main() {
 		region     = flag.String("region", "", "region to capture as WxH+X+Y when -capture is region")
 		fps        = flag.Int("fps", 60, "maximum recording frame rate")
 		audio      = flag.String("audio", "default_output", "audio source; empty disables audio")
-		codec      = flag.String("codec", "h264", "video codec")
+		codec      = flag.String("codec", "vp9", "video codec")
 		quality    = flag.String("quality", "very_high", "recording quality")
 		cursor     = flag.Bool("cursor", true, "include the pointer in recordings")
 

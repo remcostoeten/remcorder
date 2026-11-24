@@ -300,3 +300,16 @@ while true; do sleep 0.05; done
 		t.Fatal("Rename() with an empty name succeeded, want error")
 	}
 }
+
+func TestResolveCodecFallsBackToSupportedCodec(t *testing.T) {
+	nvidia := map[string]bool{"h264": true, "hevc": true}
+	if got := resolveCodec("vp9", nvidia); got != "h264" {
+		t.Fatalf("resolveCodec(vp9) = %q, want h264", got)
+	}
+	if got := resolveCodec("hevc", nvidia); got != "hevc" {
+		t.Fatalf("resolveCodec(hevc) = %q, want hevc", got)
+	}
+	if got := resolveCodec("vp9", nil); got != "vp9" {
+		t.Fatalf("resolveCodec(vp9, unknown) = %q, want vp9", got)
+	}
+}

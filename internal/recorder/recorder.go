@@ -85,6 +85,7 @@ type Recorder struct {
 	config             Config
 	binary             string
 	firstFrameSupport  bool
+	videoCodecs        map[string]bool
 	cmd                *exec.Cmd
 	done               chan struct{}
 	startedAt          time.Time
@@ -115,7 +116,41 @@ func New(config Config) (*Recorder, error) {
 	if err != nil {
 		return nil, errors.New("gpu-screen-recorder was not found in PATH")
 	}
-	return &Recorder{config: config, binary: binary, firstFrameSupport: supportsFirstFrameTimestamp(binary)}, nil
+	return &Recorder{
+		config:            config,
+		binary:            binary,
+		firstFrameSupport: supportsFirstFrameTimestamp(binary),
+		videoCodecs:       supportedVideoCodecs(binary),
+	}, nil
+}
+
+func supportedVideoCodecs(binary string) map[string]bool {
+	output, _ := exec.Command(binary, "--info").CombinedOutput()
+	codecs := map[string]bool{}
+	inSection := false
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "section=") {
+			inSection = line == "section=video_codecs"
+			continue
+		}
+		if inSection && line != "" {
+			codecs[line] = true
+		}
+	}
+	return codecs
+}
+
+func resolveCodec(requested string, supported map[string]bool) string {
+	if len(supported) == 0 || supported[requested] {
+		return requested
+	}
+	for _, codec := range []string{"vp9", "vp8", "h264", "hevc", "av1", "h264_software"} {
+		if supported[codec] {
+			return codec
+		}
+	}
+	return requested
 }
 
 func supportsFirstFrameTimestamp(binary string) bool {
@@ -147,8 +182,10 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		return state, fmt.Errorf("create output directory: %w", err)
 	}
 
+	config.Codec = resolveCodec(config.Codec, r.videoCodecs)
+
 	now := time.Now()
-	output := filepath.Join(config.OutputDirectory, now.Format("2006-01-02_15-04-05.000")+".mp4")
+	output := filepath.Join(config.OutputDirectory, now.Format("2006-01-02_15-04-05.000")+"."+containerFor(config.Codec))
 	args := []string{
 		"-w", config.Capture,
 		"-f", strconv.Itoa(config.FPS),
@@ -169,8 +206,11 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 	}
 	if strings.TrimSpace(config.Audio) != "" {
 		args = append(args, "-a", config.Audio)
+		if containerFor(config.Codec) == "webm" {
+			args = append(args, "-ac", "opus")
+		}
 	}
-	args = append(args, "-o", output)
+	args = append(args, "-c", containerFor(config.Codec), "-o", output)
 
 	r.stderr.Reset()
 	cmd := exec.Command(r.binary, args...)
@@ -592,6 +632,13 @@ func signalProcessGroup(pid int, signal syscall.Signal) error {
 		return nil
 	}
 	return err
+}
+
+func containerFor(codec string) string {
+	if codec == "vp8" || codec == "vp9" {
+		return "webm"
+	}
+	return "mp4"
 }
 
 func yesNo(value bool) string {
