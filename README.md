@@ -87,12 +87,15 @@ bind = SUPER SHIFT, R, exec, remcorderctl toggle
 bind = SUPER SHIFT, P, exec, remcorderctl toggle-pause
 ```
 
+A shortcut records with the settings you chose in the app: capture source, region, audio, quality and keystrokes. The app saves them in the daemon whenever you change one.
+
 Other commands:
 
 ```sh
 remcorderctl --delay 3s start
 remcorderctl --open-dir stop
 remcorderctl --json status
+remcorderctl configure -fps 30 -quality high
 remcorder --trim /path/to/video.mp4
 ```
 

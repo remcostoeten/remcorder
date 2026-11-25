@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/remcostoeten/remcorder/internal/control"
+	"github.com/remcostoeten/remcorder/internal/recorder"
 )
 
 func main() {
@@ -26,28 +27,59 @@ func main() {
 	delay := flag.Duration("delay", 0, "wait this long before sending a start command")
 	openFile := flag.Bool("open", false, "open the recording with the default application once it stops")
 	openDir := flag.Bool("open-dir", false, "open the recording's folder once it stops")
+	capture := flag.String("capture", "", "capture source for configure, start or toggle (screen, portal, a monitor name, or region)")
+	region := flag.String("region", "", "region as WxH+X+Y when -capture is region")
+	fps := flag.Int("fps", 0, "maximum frame rate")
+	audio := flag.String("audio", "", "audio sources joined by |; an empty value records no audio")
+	codec := flag.String("codec", "", "video codec")
+	quality := flag.String("quality", "", "recording quality")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|rename <new-name>>\n\n", os.Args[0])
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|configure|rename <new-name>> [options]\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 
 	action := control.ActionStatus
+	var arguments []string
 	if flag.NArg() >= 1 {
 		action = control.Action(strings.ToLower(flag.Arg(0)))
+		_ = flag.CommandLine.Parse(flag.Args()[1:])
+		arguments = flag.Args()
 	}
 	if !action.Valid() {
-		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, or rename)", action))
+		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, configure, or rename)", action))
 	}
 	renameTarget := ""
 	if action == control.ActionRename {
-		if flag.NArg() != 2 {
+		if len(arguments) != 1 {
 			exitError(errors.New("rename expects exactly one argument: the new file name or path"))
 		}
-		renameTarget = flag.Arg(1)
-	} else if flag.NArg() > 1 {
+		renameTarget = arguments[0]
+	} else if len(arguments) > 0 {
 		flag.Usage()
 		os.Exit(2)
+	}
+
+	var options recorder.StartOptions
+	flag.Visit(func(set *flag.Flag) {
+		switch set.Name {
+		case "capture":
+			options.Capture = *capture
+		case "region":
+			options.Region = *region
+		case "fps":
+			options.FPS = *fps
+		case "audio":
+			options.Audio = audio
+		case "codec":
+			options.Codec = *codec
+		case "quality":
+			options.Quality = *quality
+		}
+	})
+	if options != (recorder.StartOptions{}) && action != control.ActionConfigure &&
+		action != control.ActionStart && action != control.ActionToggle {
+		exitError(fmt.Errorf("recording options only apply to configure, start and toggle, not %s", action))
 	}
 
 	if action == control.ActionStart && *delay > 0 {
@@ -55,7 +87,7 @@ func main() {
 		time.Sleep(*delay)
 	}
 
-	response, err := control.Call(*socketPath, control.Request{Action: action, Path: renameTarget}, *timeout)
+	response, err := control.Call(*socketPath, control.Request{Action: action, Options: options, Path: renameTarget}, *timeout)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			exitError(fmt.Errorf("remcorder daemon is not running (socket %s is missing)", *socketPath))
@@ -69,6 +101,8 @@ func main() {
 		if err := encoder.Encode(response); err != nil {
 			exitError(err)
 		}
+	} else if action == control.ActionConfigure {
+		printProfile(response)
 	} else {
 		printHuman(response)
 	}
@@ -92,6 +126,20 @@ func openPath(path string) {
 	if err := exec.Command("xdg-open", path).Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "remcorderctl: could not open", path+":", err)
 	}
+}
+
+func printProfile(response control.Response) {
+	if !response.OK {
+		fmt.Fprintln(os.Stderr, "error:", response.Error)
+		return
+	}
+	if response.Profile == nil || *response.Profile == (recorder.StartOptions{}) {
+		fmt.Println("no saved profile; recordings use the daemon flags")
+		return
+	}
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	_ = encoder.Encode(response.Profile)
 }
 
 func printHuman(response control.Response) {

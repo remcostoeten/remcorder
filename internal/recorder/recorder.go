@@ -104,6 +104,8 @@ type Recorder struct {
 	selectCmd          *exec.Cmd
 	selectionReady     bool
 	selectionCancelled bool
+	profile            StartOptions
+	profilePath        string
 }
 
 func New(config Config) (*Recorder, error) {
@@ -169,7 +171,7 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		r.mu.Unlock()
 		return state, ErrAlreadyRecording
 	}
-	config := applyOptions(r.config, options)
+	config := applyOptions(applyOptions(r.config, r.profile), options)
 	if err := validateConfig(config); err != nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()

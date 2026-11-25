@@ -166,6 +166,7 @@ RecorderBackend::RecorderBackend(QObject *parent)
 
     loadSettings();
     setupTray();
+    connect(this, &RecorderBackend::settingsChanged, this, &RecorderBackend::scheduleProfilePush);
     connect(this, &RecorderBackend::countdownChanged, this, &RecorderBackend::updateTray);
 
     m_pollTimer = new QTimer(this);
@@ -813,11 +814,8 @@ void RecorderBackend::cancelCountdown()
     emit countdownChanged();
 }
 
-void RecorderBackend::beginRecording()
+QJsonObject RecorderBackend::recordingOptions() const
 {
-    if (m_desktopAudioEnabled || m_microphoneEnabled)
-        refreshDevices();
-
     QStringList audio;
     if (m_desktopAudioEnabled)
         audio << m_outputDevice;
@@ -849,10 +847,54 @@ void RecorderBackend::beginRecording()
     };
     if (m_captureSource == QStringLiteral("region"))
         options.insert(QStringLiteral("region"), m_captureRegion);
+    return options;
+}
+
+void RecorderBackend::scheduleProfilePush()
+{
+    if (!m_profileTimer) {
+        m_profileTimer = new QTimer(this);
+        m_profileTimer->setSingleShot(true);
+        m_profileTimer->setInterval(400);
+        connect(m_profileTimer, &QTimer::timeout, this, &RecorderBackend::pushProfile);
+    }
+    m_profileTimer->start();
+}
+
+void RecorderBackend::pushProfile()
+{
+    if (!m_serviceAvailable)
+        return;
+    QJsonObject profile = recordingOptions();
+    if (m_captureSource == QStringLiteral("region") && m_captureRegion.isEmpty()) {
+        profile.remove(QStringLiteral("capture"));
+        profile.remove(QStringLiteral("region"));
+    }
+    if (profile == m_pushedProfile)
+        return;
+    QJsonObject response;
+    if (request({
+            {QStringLiteral("action"), QStringLiteral("configure")},
+            {QStringLiteral("options"), profile},
+        }, &response, false)
+        || response.contains(QStringLiteral("ok"))) {
+        m_pushedProfile = profile;
+        return;
+    }
+    if (m_serviceAvailable)
+        scheduleProfilePush();
+}
+
+void RecorderBackend::beginRecording()
+{
+    if (m_desktopAudioEnabled || m_microphoneEnabled)
+        refreshDevices();
+
+    QJsonObject options = recordingOptions();
     if (m_captureSource == QStringLiteral("portal"))
         options.insert(QStringLiteral("restore_portal_session"), m_selectionReady);
     QJsonObject response;
-    m_activeCodec = codec;
+    m_activeCodec = options.value(QStringLiteral("codec")).toString();
     if (request({
             {QStringLiteral("action"), QStringLiteral("start")},
             {QStringLiteral("options"), options},
@@ -1521,6 +1563,10 @@ void RecorderBackend::setServiceAvailable(bool available)
     if (available == m_serviceAvailable)
         return;
     m_serviceAvailable = available;
+    if (available) {
+        m_pushedProfile = {};
+        scheduleProfilePush();
+    }
     emit serviceAvailableChanged();
     updateTray();
 }

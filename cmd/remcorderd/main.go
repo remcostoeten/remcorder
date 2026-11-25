@@ -50,11 +50,13 @@ func main() {
 		keysHold  = flag.Float64("keystroke-hold", 2.5, "seconds a keystroke stays on screen after the last press")
 		keysLimit = flag.Int("keystroke-limit", 12, "maximum number of keystrokes shown side by side")
 
-		stateFile string
-		keysFile  string
+		stateFile   string
+		keysFile    string
+		profileFile string
 	)
 	flag.StringVar(&stateFile, "state-file", "", "JSON state snapshot path (defaults beside the socket)")
 	flag.StringVar(&keysFile, "keystroke-file", "", "JSON keystroke snapshot path (defaults beside the socket)")
+	flag.StringVar(&profileFile, "profile", "", "recording profile the app saves; it overrides the flags above (defaults to ~/.config/remcorder/profile.json)")
 	flag.Parse()
 	if stateFile == "" {
 		stateFile = filepath.Join(filepath.Dir(*socketPath), "state.json")
@@ -77,6 +79,14 @@ func main() {
 	})
 	if err != nil {
 		log.Fatal(err)
+	}
+	if profileFile == "" {
+		if profileFile, err = recorder.DefaultProfilePath(); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := engine.LoadProfile(profileFile); err != nil {
+		log.Printf("ignoring saved profile: %v", err)
 	}
 	listener, err := listen(*socketPath)
 	if err != nil {
@@ -232,10 +242,15 @@ func handle(conn net.Conn, engine *recorder.Recorder) {
 	}
 
 	var (
-		state recorder.State
-		err   error
+		state   recorder.State
+		profile *recorder.StartOptions
+		err     error
 	)
 	switch request.Action {
+	case control.ActionConfigure:
+		var merged recorder.StartOptions
+		merged, state, err = engine.Configure(request.Options)
+		profile = &merged
 	case control.ActionStatus:
 		state = engine.State()
 	case control.ActionStart:
@@ -284,7 +299,7 @@ func handle(conn net.Conn, engine *recorder.Recorder) {
 		state = engine.State()
 	}
 
-	response := control.Response{OK: err == nil, State: state}
+	response := control.Response{OK: err == nil, State: state, Profile: profile}
 	if err != nil {
 		response.Error = err.Error()
 	}

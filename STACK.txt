@@ -65,7 +65,11 @@ CONTROL PLANE
   Socket: $XDG_RUNTIME_DIR/remcorder/remcorder.sock
           (override with $REMCORDER_SOCKET; falls back to /tmp/remcorder-$UID/)
   Protocol: one JSON Request in, one JSON Response out, per connection.
-  Actions: status | start | stop | toggle | pause | resume | toggle-pause
+  Actions: status | start | stop | discard | toggle | pause | resume | toggle-pause
+           | prepare-selection | cancel-selection | rename | configure
+  configure merges StartOptions into the saved profile
+  (~/.config/remcorder/profile.json). Precedence: daemon flags, then the
+  profile, then options on a single start.
   Defined in internal/control/control.go — shared by daemon, CLI, and GUI.
 
 STATE PLANE (one-way, read-only for consumers)

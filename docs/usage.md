@@ -152,7 +152,18 @@ remcorderctl --json status
 remcorderctl --delay 3s start
 remcorderctl --open stop              # open the recording when it stops
 remcorderctl --open-dir stop          # open the recording's folder when it stops
+remcorderctl configure                # show the saved recording profile
+remcorderctl configure -capture portal -fps 30
+remcorderctl start -capture screen    # one recording only; the profile is unchanged
 ```
+
+`configure` changes the saved recording profile that `start` and `toggle` use
+when they get no options of their own. The app saves your choices there whenever
+you change a setting, so a keybound `toggle` records the same capture source,
+region, audio, quality and keystroke setting as the record button. It accepts
+`-capture`, `-region`, `-fps`, `-audio`, `-codec` and `-quality`; `-audio ""`
+turns audio off. The same flags on `start` or `toggle` apply to that one
+recording. The profile lives in `~/.config/remcorder/profile.json`.
 
 `--delay` only applies to `start` and waits before sending the command, so you
 can switch windows before capture begins. `--open`/`--open-dir` only fire on
@@ -175,8 +186,12 @@ To use portal selection by default from the CLI, put the following in
 REMCORDER_DAEMON_ARGS=-capture portal
 ```
 
-Restart with `systemctl --user restart remcorder.service`. The app can override
-these defaults per recording. Available daemon options:
+Restart with `systemctl --user restart remcorder.service`. These flags are the
+starting point. The saved recording profile overrides them, and options sent
+with a single start override both. Once the app has run, its settings are in
+the profile, so change them in the app or with `remcorderctl configure` rather
+than here. Delete `~/.config/remcorder/profile.json` to go back to the flags.
+Available daemon options:
 
 ```text
 -capture screen|portal|region|DP-1
@@ -212,8 +227,9 @@ picks the hold time (1s to 10s). **Placement** chooses where the chips live:
 
 Everything is sent to the daemon per recording, so no restart is needed.
 
-For `remcorderctl start` and other scripted recordings the daemon's own flags
-set the default instead:
+`remcorderctl start` and keybound toggles follow the app's setting through the
+saved recording profile. Without a profile the daemon's own flags set the
+default:
 
 ```sh
 mkdir -p ~/.config/remcorder

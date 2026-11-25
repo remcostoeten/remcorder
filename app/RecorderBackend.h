@@ -241,6 +241,9 @@ private:
     void updateRecentMenu();
     void notifyTray(const QString &title, const QString &path);
     void rememberRecentRecording(const QString &path);
+    QJsonObject recordingOptions() const;
+    void scheduleProfilePush();
+    void pushProfile();
     void beginRecording();
     void beginCountdown();
     bool prepareCaptureSelection();
@@ -359,6 +362,8 @@ private:
     QElapsedTimer m_micPeakAge;
 
     QTimer *m_pollTimer = nullptr;
+    QTimer *m_profileTimer = nullptr;
+    QJsonObject m_pushedProfile;
     QSystemTrayIcon *m_tray = nullptr;
     QMenu *m_trayMenu = nullptr;
     QAction *m_showAction = nullptr;

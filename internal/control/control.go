@@ -27,12 +27,13 @@ const (
 	ActionPrepare     Action = "prepare-selection"
 	ActionCancelPrep  Action = "cancel-selection"
 	ActionRename      Action = "rename"
+	ActionConfigure   Action = "configure"
 )
 
 func (action Action) Valid() bool {
 	switch action {
 	case ActionStatus, ActionStart, ActionStop, ActionDiscard, ActionKeystrokes, ActionToggle, ActionPause, ActionResume, ActionTogglePause,
-		ActionPrepare, ActionCancelPrep, ActionRename:
+		ActionPrepare, ActionCancelPrep, ActionRename, ActionConfigure:
 		return true
 	default:
 		return false
@@ -46,9 +47,10 @@ type Request struct {
 }
 
 type Response struct {
-	OK    bool           `json:"ok"`
-	State recorder.State `json:"state"`
-	Error string         `json:"error,omitempty"`
+	OK      bool                   `json:"ok"`
+	State   recorder.State         `json:"state"`
+	Profile *recorder.StartOptions `json:"profile,omitempty"`
+	Error   string                 `json:"error,omitempty"`
 }
 
 func DefaultSocketPath() (string, error) {
