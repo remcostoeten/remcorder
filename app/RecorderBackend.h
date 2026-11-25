@@ -248,7 +248,8 @@ private:
     void scheduleProfilePush();
     void pushProfile();
     void beginRecording();
-    void beginCountdown();
+    void syncCountdown(qint64 remainingMilliseconds);
+    void updateCountdown();
     bool prepareCaptureSelection();
     void abandonCaptureSelection();
     void playCue(const QList<QPair<double, int>> &tones);
@@ -339,6 +340,7 @@ private:
     int m_startDelaySeconds = 0;
     int m_countdownRemaining = 0;
     QTimer *m_countdownTimer = nullptr;
+    qint64 m_countdownEndsAt = 0;
     bool m_choosingSource = false;
     bool m_selectionReady = false;
     bool m_awaitingFirstFrame = false;

@@ -26,7 +26,7 @@ func main() {
 	socketPath := flag.String("socket", defaultSocket, "path to the daemon Unix socket")
 	asJSON := flag.Bool("json", false, "print the complete response as JSON")
 	timeout := flag.Duration("timeout", 15*time.Second, "maximum time to wait for the daemon")
-	delay := flag.Duration("delay", 0, "wait this long before sending a start command")
+	delay := flag.Duration("delay", 0, "count down this long before the recording starts (configure, start or toggle)")
 	openFile := flag.Bool("open", false, "open the recording with the default application once it stops")
 	openDir := flag.Bool("open-dir", false, "open the recording's folder once it stops")
 	capture := flag.String("capture", "", "capture source for configure, start or toggle (screen, portal, a monitor name, or region)")
@@ -80,6 +80,9 @@ func main() {
 			options.Codec = *codec
 		case "quality":
 			options.Quality = *quality
+		case "delay":
+			seconds := delay.Seconds()
+			options.StartDelay = &seconds
 		}
 	})
 	if options != (recorder.StartOptions{}) && action != control.ActionConfigure &&
@@ -92,11 +95,6 @@ func main() {
 			exitDaemonError(err, *socketPath)
 		}
 		return
-	}
-
-	if action == control.ActionStart && *delay > 0 {
-		fmt.Printf("starting in %s…\n", delay.Round(time.Second))
-		time.Sleep(*delay)
 	}
 
 	response, err := control.Call(*socketPath, control.Request{Action: action, Options: options, Path: renameTarget}, *timeout)
@@ -174,6 +172,10 @@ func printHuman(response control.Response) {
 	}
 
 	state := response.State
+	if state.StartingAt != "" {
+		fmt.Printf("starting in %s\n", (time.Duration(state.CountdownMS) * time.Millisecond).Round(time.Second))
+		return
+	}
 	if state.Recording {
 		if state.Paused {
 			fmt.Printf("paused %s", formatDuration(state.DurationSeconds))

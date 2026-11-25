@@ -751,34 +751,42 @@ void RecorderBackend::startRecording()
         if (prepareCaptureSelection())
             return;
     }
-    beginCountdown();
+    beginRecording();
 }
 
-void RecorderBackend::beginCountdown()
+void RecorderBackend::syncCountdown(qint64 remainingMilliseconds)
 {
-    if (m_startDelaySeconds <= 0 || m_recording) {
-        beginRecording();
+    if (remainingMilliseconds <= 0) {
+        if (m_countdownTimer)
+            m_countdownTimer->stop();
+        if (m_countdownRemaining != 0) {
+            m_countdownRemaining = 0;
+            emit countdownChanged();
+        }
         return;
     }
-
     if (!m_countdownTimer) {
         m_countdownTimer = new QTimer(this);
-        m_countdownTimer->setInterval(1000);
-        connect(m_countdownTimer, &QTimer::timeout, this, [this] {
-            --m_countdownRemaining;
-            emit countdownChanged();
-            if (m_countdownRemaining > 0) {
-                playCountdownTick(m_countdownRemaining == 1);
-                return;
-            }
-            m_countdownTimer->stop();
-            beginRecording();
-        });
+        m_countdownTimer->setInterval(100);
+        connect(m_countdownTimer, &QTimer::timeout, this, &RecorderBackend::updateCountdown);
     }
-    m_countdownRemaining = m_startDelaySeconds;
-    emit countdownChanged();
-    playCountdownTick(m_countdownRemaining == 1);
+    m_countdownEndsAt = QDateTime::currentMSecsSinceEpoch() + remainingMilliseconds;
     m_countdownTimer->start();
+    updateCountdown();
+}
+
+void RecorderBackend::updateCountdown()
+{
+    const qint64 left = m_countdownEndsAt - QDateTime::currentMSecsSinceEpoch();
+    const int remaining = left > 0 ? int((left + 999) / 1000) : 0;
+    if (remaining == 0)
+        m_countdownTimer->stop();
+    if (remaining == m_countdownRemaining)
+        return;
+    m_countdownRemaining = remaining;
+    emit countdownChanged();
+    if (remaining > 0)
+        playCountdownTick(remaining == 1);
 }
 
 bool RecorderBackend::prepareCaptureSelection()
@@ -792,7 +800,7 @@ bool RecorderBackend::prepareCaptureSelection()
                     if (reply.ok && selecting)
                         return;
                     m_startAfterSelection = false;
-                    beginCountdown();
+                    beginRecording();
                 });
     return true;
 }
@@ -805,12 +813,9 @@ void RecorderBackend::abandonCaptureSelection()
 
 void RecorderBackend::cancelCountdown()
 {
-    if (m_countdownTimer)
-        m_countdownTimer->stop();
     if (m_countdownRemaining == 0)
         return;
-    m_countdownRemaining = 0;
-    emit countdownChanged();
+    sendCommand({{QStringLiteral("action"), QStringLiteral("stop")}}, 1500);
 }
 
 QJsonObject RecorderBackend::recordingOptions() const
@@ -843,6 +848,7 @@ QJsonObject RecorderBackend::recordingOptions() const
         {QStringLiteral("cursor"), m_captureCursor},
         {QStringLiteral("keystrokes"), m_showKeystrokes},
         {QStringLiteral("keystroke_hold"), m_keystrokeHoldSeconds},
+        {QStringLiteral("start_delay"), double(m_startDelaySeconds)},
     };
     if (m_captureSource == QStringLiteral("region"))
         options.insert(QStringLiteral("region"), m_captureRegion);
@@ -1456,6 +1462,7 @@ void RecorderBackend::applyState(const QJsonObject &state)
     m_awaitingFirstFrame = state.value(QStringLiteral("awaiting_first_frame")).toBool();
     m_choosingSource = state.value(QStringLiteral("selecting")).toBool();
     m_selectionReady = state.value(QStringLiteral("selection_ready")).toBool();
+    syncCountdown(state.value(QStringLiteral("countdown_ms")).toInteger());
 
     m_elapsedBaseMs = state.contains(QStringLiteral("elapsed_ms"))
         ? state.value(QStringLiteral("elapsed_ms")).toInteger()
@@ -1489,7 +1496,7 @@ void RecorderBackend::applyState(const QJsonObject &state)
         const bool wanted = m_startAfterSelection;
         m_startAfterSelection = false;
         if (wanted && m_selectionReady)
-            QTimer::singleShot(0, this, &RecorderBackend::beginCountdown);
+            QTimer::singleShot(0, this, &RecorderBackend::beginRecording);
     }
 
     if (!wasCapturing && m_recording && !m_awaitingFirstFrame) {

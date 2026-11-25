@@ -32,6 +32,7 @@ var (
 	ErrAlreadySelecting = errors.New("a capture picker is already open")
 	ErrSelectionAborted = errors.New("the capture selection was cancelled")
 	ErrNothingToRename  = errors.New("there is no finished recording to rename")
+	ErrCountingDown     = errors.New("a countdown to a recording is already running")
 )
 
 type Config struct {
@@ -46,6 +47,7 @@ type Config struct {
 	RestorePortalSession bool
 	Keystrokes           bool
 	KeystrokeHold        float64
+	StartDelay           float64
 }
 
 type StartOptions struct {
@@ -60,6 +62,7 @@ type StartOptions struct {
 	RestorePortalSession *bool    `json:"restore_portal_session,omitempty"`
 	Keystrokes           *bool    `json:"keystrokes,omitempty"`
 	KeystrokeHold        *float64 `json:"keystroke_hold,omitempty"`
+	StartDelay           *float64 `json:"start_delay,omitempty"`
 }
 
 type State struct {
@@ -78,6 +81,14 @@ type State struct {
 	KeystrokeHold      float64 `json:"keystroke_hold,omitempty"`
 	Selecting          bool    `json:"selecting"`
 	SelectionReady     bool    `json:"selection_ready"`
+	StartingAt         string  `json:"starting_at,omitempty"`
+	CountdownMS        int64   `json:"countdown_ms,omitempty"`
+}
+
+type countdown struct {
+	config  Config
+	startAt time.Time
+	timer   *time.Timer
 }
 
 type Recorder struct {
@@ -107,6 +118,7 @@ type Recorder struct {
 	selectionCancelled bool
 	profile            StartOptions
 	profilePath        string
+	countdown          *countdown
 }
 
 func New(config Config) (*Recorder, error) {
@@ -172,12 +184,62 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		r.mu.Unlock()
 		return state, ErrAlreadyRecording
 	}
+	if r.countdown != nil {
+		state := r.stateLocked(time.Now())
+		r.mu.Unlock()
+		return state, ErrCountingDown
+	}
 	config := applyOptions(applyOptions(r.config, r.profile), options)
 	if err := validateConfig(config); err != nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
 		return state, err
 	}
+	if config.StartDelay > 0 {
+		pending := &countdown{config: config, startAt: time.Now().Add(time.Duration(config.StartDelay * float64(time.Second)))}
+		pending.timer = time.AfterFunc(time.Until(pending.startAt), func() { r.finishCountdown(pending) })
+		r.countdown = pending
+		r.lastError = ""
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+		return state, nil
+	}
+	return r.launchLocked(config)
+}
+
+func (r *Recorder) finishCountdown(pending *countdown) {
+	r.mu.Lock()
+	if r.countdown != pending {
+		r.mu.Unlock()
+		return
+	}
+	r.countdown = nil
+	if r.cmd != nil {
+		r.mu.Unlock()
+		return
+	}
+	if _, err := r.launchLocked(pending.config); err != nil {
+		r.mu.Lock()
+		r.lastError = err.Error()
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+	}
+}
+
+func (r *Recorder) cancelCountdownLocked() bool {
+	if r.countdown == nil {
+		return false
+	}
+	r.countdown.timer.Stop()
+	r.countdown = nil
+	return true
+}
+
+func (r *Recorder) launchLocked(config Config) (State, error) {
 	if err := os.MkdirAll(config.OutputDirectory, 0o755); err != nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
@@ -260,6 +322,9 @@ func validateConfig(config Config) error {
 	if strings.TrimSpace(config.Capture) == "" {
 		return errors.New("capture source must not be empty")
 	}
+	if config.StartDelay < 0 || config.StartDelay > 60 {
+		return fmt.Errorf("start delay must be between 0 and 60 seconds, got %g", config.StartDelay)
+	}
 	if config.FPS < 1 || config.FPS > 1000 {
 		return fmt.Errorf("fps must be between 1 and 1000, got %d", config.FPS)
 	}
@@ -314,6 +379,9 @@ func applyOptions(config Config, options StartOptions) Config {
 	}
 	if options.KeystrokeHold != nil && *options.KeystrokeHold > 0 {
 		config.KeystrokeHold = *options.KeystrokeHold
+	}
+	if options.StartDelay != nil {
+		config.StartDelay = *options.StartDelay
 	}
 	return config
 }
@@ -386,6 +454,13 @@ func (r *Recorder) Discard(ctx context.Context) (State, error) {
 
 func (r *Recorder) finish(ctx context.Context, discard bool) (State, error) {
 	r.mu.Lock()
+	if r.cmd == nil && r.cancelCountdownLocked() {
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+		return state, nil
+	}
 	if r.cmd == nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
@@ -613,6 +688,10 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		KeystrokeHold:      r.keystrokeHold,
 		Selecting:          r.selectCmd != nil,
 		SelectionReady:     r.selectionReady,
+	}
+	if r.countdown != nil {
+		state.StartingAt = r.countdown.startAt.Format(time.RFC3339Nano)
+		state.CountdownMS = max(1, r.countdown.startAt.Sub(now).Milliseconds())
 	}
 	if r.cmd != nil {
 		pausedFor := r.pausedFor

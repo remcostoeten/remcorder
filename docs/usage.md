@@ -30,6 +30,9 @@ can bring the right window forward first. During the countdown the hero card
 shows the seconds left and the record button turns into a cancel button; `Esc`,
 the tray's stop entry, and clicking the button all abort it.
 
+The daemon runs the countdown, so a keybound `remcorderctl toggle` counts down
+too, and pressing the shortcut again during the countdown cancels it.
+
 **Capture → Sound cues** plays a synthesized two-note ping when a recording
 starts, a falling pair when it stops, and a tick per countdown second. The tones
 are generated in memory and played through the default output device, so they do
@@ -166,8 +169,10 @@ region, audio, quality and keystroke setting as the record button. It accepts
 turns audio off. The same flags on `start` or `toggle` apply to that one
 recording. The profile lives in `~/.config/remcorder/profile.json`.
 
-`--delay` only applies to `start` and waits before sending the command, so you
-can switch windows before capture begins. `--open`/`--open-dir` only fire on
+`--delay` counts down before the recording starts, so you can switch windows
+first. Like the other recording flags it works on `start` and `toggle` for one
+recording, or on `configure` to save it. `stop` or `toggle` during the countdown
+cancels it. `--open`/`--open-dir` only fire on
 `stop`/`toggle` calls that actually end a recording, and use `xdg-open` to launch
 the file or folder in your default application.
 

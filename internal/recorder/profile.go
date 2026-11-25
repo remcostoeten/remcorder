@@ -99,6 +99,9 @@ func mergeOptions(base, update StartOptions) StartOptions {
 	if update.KeystrokeHold != nil && *update.KeystrokeHold > 0 {
 		base.KeystrokeHold = update.KeystrokeHold
 	}
+	if update.StartDelay != nil {
+		base.StartDelay = update.StartDelay
+	}
 	return base
 }
 

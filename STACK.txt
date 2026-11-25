@@ -80,6 +80,8 @@ CONTROL PLANE
   pauses. Clients can advance the clock locally after the first frame while
   recording is active and unpaused.
   The daemon closes the stream on shutdown or when a subscriber falls behind.
+  A start with start_delay > 0 counts down in the daemon: state carries
+  starting_at and countdown_ms, and stop, discard or toggle cancel it.
   configure merges StartOptions into the saved profile
   (~/.config/remcorder/profile.json). Precedence: daemon flags, then the
   profile, then options on a single start.

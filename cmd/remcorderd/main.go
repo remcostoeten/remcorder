@@ -279,7 +279,7 @@ func handle(conn net.Conn, engine *recorder.Recorder, events *eventHub) {
 		state, err = engine.Discard(ctx)
 		cancel()
 	case control.ActionToggle:
-		if engine.State().Recording {
+		if current := engine.State(); current.Recording || current.StartingAt != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			state, err = engine.Stop(ctx)
 			cancel()
