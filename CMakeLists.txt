@@ -33,6 +33,8 @@ qt_add_executable(remcorder
     app/Branding.h
     app/DaemonClient.cpp
     app/DaemonClient.h
+    app/GlobalShortcuts.cpp
+    app/GlobalShortcuts.h
     app/RecorderBackend.cpp
     app/RecorderBackend.h
     app/SingleInstance.cpp
@@ -182,4 +184,17 @@ if(REMCORDER_BUILD_TESTS)
     target_include_directories(daemonclient-tests PRIVATE app)
     target_link_libraries(daemonclient-tests PRIVATE Qt6::Test Qt6::Network)
     add_test(NAME daemonclient COMMAND daemonclient-tests)
+
+    qt_add_executable(globalshortcuts-tests
+        tests/globalshortcuts.cpp
+        app/GlobalShortcuts.cpp app/GlobalShortcuts.h
+    )
+    target_include_directories(globalshortcuts-tests PRIVATE app)
+    target_link_libraries(globalshortcuts-tests PRIVATE Qt6::Test Qt6::DBus)
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    if(DBUS_RUN_SESSION)
+        add_test(NAME globalshortcuts COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:globalshortcuts-tests>)
+    else()
+        add_test(NAME globalshortcuts COMMAND globalshortcuts-tests)
+    endif()
 endif()

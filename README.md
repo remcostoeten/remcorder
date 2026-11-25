@@ -73,7 +73,9 @@ On Fedora the script offers a COPR for `gpu-screen-recorder`. On Debian and Ubun
 
 ## Keyboard shortcuts and scripts
 
-Bind these commands in your desktop or compositor settings:
+On KDE Plasma, Hyprland and other desktops with the global shortcuts portal, open **Recording → Shortcuts** in the app and press **Set up shortcuts**. Your desktop asks which keys to use, Meta+Shift+R and Meta+Shift+P by default. They work while the app runs, also from the tray, so turn on **Start at login** there as well.
+
+Without the portal, bind these commands in your desktop or compositor settings:
 
 ```sh
 remcorderctl toggle

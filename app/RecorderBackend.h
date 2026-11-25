@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DaemonClient.h"
+#include "GlobalShortcuts.h"
 
 #include <QAudioFormat>
 #include <QElapsedTimer>
@@ -51,6 +52,10 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(QString outputDirectory READ outputDirectory WRITE setOutputDirectory NOTIFY settingsChanged)
     Q_PROPERTY(bool captureCursor READ captureCursor WRITE setCaptureCursor NOTIFY settingsChanged)
     Q_PROPERTY(bool soundCuesEnabled READ soundCuesEnabled WRITE setSoundCuesEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool shortcutsAvailable READ shortcutsAvailable NOTIFY shortcutsChanged)
+    Q_PROPERTY(bool shortcutsBound READ shortcutsBound NOTIFY shortcutsChanged)
+    Q_PROPERTY(QVariantList shortcutList READ shortcutList NOTIFY shortcutsChanged)
+    Q_PROPERTY(bool startAtLogin READ startAtLogin WRITE setStartAtLogin NOTIFY startAtLoginChanged)
     Q_PROPERTY(bool showKeystrokes READ showKeystrokes WRITE setShowKeystrokes NOTIFY settingsChanged)
     Q_PROPERTY(double keystrokeHoldSeconds READ keystrokeHoldSeconds WRITE setKeystrokeHoldSeconds NOTIFY settingsChanged)
     Q_PROPERTY(QString keystrokePlacement READ keystrokePlacement WRITE setKeystrokePlacement NOTIFY settingsChanged)
@@ -113,6 +118,11 @@ public:
     QString outputDirectory() const { return m_outputDirectory; }
     bool captureCursor() const { return m_captureCursor; }
     bool soundCuesEnabled() const { return m_soundCuesEnabled; }
+    bool shortcutsAvailable() const { return m_shortcuts->available(); }
+    bool shortcutsBound() const { return m_shortcuts->bound(); }
+    QVariantList shortcutList() const { return m_shortcuts->shortcuts(); }
+    bool startAtLogin() const;
+    void setStartAtLogin(bool value);
     bool showKeystrokes() const { return m_showKeystrokes; }
     QVariantList keystrokeTokens() const { return m_keystrokeTokens; }
     bool keystrokesVisible() const { return m_keystrokesVisible; }
@@ -180,6 +190,8 @@ public:
     Q_INVOKABLE void togglePause();
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void startService();
+    Q_INVOKABLE void setUpShortcuts();
+    Q_INVOKABLE void turnOffShortcuts();
     Q_INVOKABLE void chooseOutputDirectory();
     Q_INVOKABLE void openOutputDirectory();
     Q_INVOKABLE void openLastRecording();
@@ -215,6 +227,8 @@ signals:
     void serviceAvailableChanged();
     void devicesChanged();
     void settingsChanged();
+    void shortcutsChanged();
+    void startAtLoginChanged();
     void errorChanged();
     void trimStateChanged();
     void waveformReady(const QString &path, const QVariantList &peaks);
@@ -230,6 +244,8 @@ signals:
     void recordingSaved(const QString &path);
 
 private:
+    void triggerShortcut(const QString &id);
+    QString autostartPath() const;
     void sendCommand(const QJsonObject &payload,
                      int timeoutMilliseconds,
                      DaemonClient::Callback done = {});
@@ -349,6 +365,7 @@ private:
     QString m_lastNotificationPath;
 
     DaemonClient *m_daemon = nullptr;
+    GlobalShortcuts *m_shortcuts = nullptr;
     bool m_serviceStartRequested = false;
     bool m_profilePushInFlight = false;
     QString m_daemonError;

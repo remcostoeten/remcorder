@@ -162,6 +162,15 @@ RecorderBackend::RecorderBackend(QObject *parent)
         && arguments.contains(QStringLiteral("--tray"))
         && trayAvailable();
 
+    m_shortcuts = new GlobalShortcuts(
+        QStringLiteral("remcorder"),
+        {{QStringLiteral("toggle-recording"), QStringLiteral("Start or stop recording"), QStringLiteral("LOGO+SHIFT+r")},
+         {QStringLiteral("toggle-pause"), QStringLiteral("Pause or resume recording"), QStringLiteral("LOGO+SHIFT+p")}},
+        this);
+    connect(m_shortcuts, &GlobalShortcuts::changed, this, &RecorderBackend::shortcutsChanged);
+    connect(m_shortcuts, &GlobalShortcuts::activated, this, &RecorderBackend::triggerShortcut);
+    connect(m_shortcuts, &GlobalShortcuts::failed, this, &RecorderBackend::setError);
+
     loadSettings();
     setupTray();
     connect(this, &RecorderBackend::settingsChanged, this, &RecorderBackend::scheduleProfilePush);
@@ -968,6 +977,74 @@ void RecorderBackend::refreshDevices()
     emit settingsChanged();
 }
 
+void RecorderBackend::setUpShortcuts()
+{
+    saveSetting(QStringLiteral("globalShortcuts"), true);
+    if (m_shortcuts->bound())
+        m_shortcuts->configure();
+    else
+        m_shortcuts->enable();
+}
+
+void RecorderBackend::turnOffShortcuts()
+{
+    saveSetting(QStringLiteral("globalShortcuts"), false);
+    m_shortcuts->disable();
+}
+
+void RecorderBackend::triggerShortcut(const QString &id)
+{
+    if (id == QStringLiteral("toggle-recording")) {
+        if (m_recording || m_countdownRemaining > 0)
+            stopRecording();
+        else
+            startRecording();
+    } else if (id == QStringLiteral("toggle-pause") && m_recording) {
+        togglePause();
+    }
+}
+
+QString RecorderBackend::autostartPath() const
+{
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+        + QStringLiteral("/autostart/remcorder-tray.desktop");
+}
+
+bool RecorderBackend::startAtLogin() const
+{
+    return QFileInfo::exists(autostartPath());
+}
+
+void RecorderBackend::setStartAtLogin(bool value)
+{
+    if (value == startAtLogin())
+        return;
+    const QString path = autostartPath();
+    if (value) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            setError(QStringLiteral("Could not write %1.").arg(path));
+            return;
+        }
+        file.write("[Desktop Entry]\n"
+                   "Type=Application\n"
+                   "Name=Remcorder (tray)\n"
+                   "GenericName=Screen Recorder\n"
+                   "Comment=Keep Remcorder in the system tray, ready to record\n"
+                   "Exec=remcorder --tray\n"
+                   "Icon=remcorder\n"
+                   "Terminal=false\n"
+                   "Categories=AudioVideo;Recorder;\n"
+                   "NoDisplay=true\n"
+                   "X-GNOME-Autostart-enabled=true\n");
+    } else if (!QFile::remove(path)) {
+        setError(QStringLiteral("Could not remove %1.").arg(path));
+        return;
+    }
+    emit startAtLoginChanged();
+}
+
 void RecorderBackend::startService()
 {
     setError(QStringLiteral("Starting the recorder service…"));
@@ -1569,6 +1646,8 @@ void RecorderBackend::loadSettings()
     if (!QFileInfo::exists(m_lastTrimmedOutputFile))
         m_lastTrimmedOutputFile.clear();
     m_soundCuesEnabled = settings.value(QStringLiteral("soundCuesEnabled"), true).toBool();
+    if (settings.value(QStringLiteral("globalShortcuts"), false).toBool())
+        m_shortcuts->enable();
     m_showKeystrokes = settings.value(QStringLiteral("showKeystrokes"), false).toBool();
     m_keystrokeHoldSeconds = qBound(
         0.5, settings.value(QStringLiteral("keystrokeHoldSeconds"), 2.5).toDouble(), 15.0);

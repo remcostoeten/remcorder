@@ -1354,11 +1354,93 @@ ApplicationWindow {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "Bind `remcorderctl toggle` (or pause / stop) to a compositor shortcut to control recordings from anywhere."
+                    text: !backend.shortcutsAvailable
+                        ? "Bind `remcorderctl toggle` (or pause / stop) to a compositor shortcut to control recordings from anywhere."
+                        : backend.shortcutsBound
+                            ? "Work anywhere while Remcorder runs, also from the tray."
+                            : "Record and pause from anywhere. Your desktop asks which keys to use."
                     color: Theme.inkFaint
                     font.family: Theme.sans
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: backend.shortcutsAvailable && backend.shortcutsBound
+                spacing: 6
+
+                Repeater {
+                    model: backend.shortcutList
+
+                    RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.description
+                            color: Theme.inkDim
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            text: modelData.trigger.length > 0 ? modelData.trigger : "Not set"
+                            color: modelData.trigger.length > 0 ? Theme.ink : Theme.inkFaint
+                            font.family: Theme.mono
+                            font.pixelSize: 11
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: backend.shortcutsAvailable
+                spacing: 8
+
+                GhostButton {
+                    implicitHeight: 30
+                    text: backend.shortcutsBound ? "Change keys" : "Set up shortcuts"
+                    onClicked: backend.setUpShortcuts()
+                }
+                GhostButton {
+                    visible: backend.shortcutsBound
+                    implicitHeight: 30
+                    text: "Turn off"
+                    onClicked: backend.turnOffShortcuts()
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Start at login"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        text: "Keep Remcorder in the tray so shortcuts always work."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.startAtLogin
+                    onToggled: backend.startAtLogin = checked
                 }
             }
         }

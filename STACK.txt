@@ -122,6 +122,7 @@ DESIGN RULES ENFORCED BY THE LAYOUT
 remcorder/
 ├── app/                      Qt 6 control center
 │   ├── main.cpp              entry point, tray/--trim flag handling
+│   ├── GlobalShortcuts.h/cpp global shortcuts through the xdg portal
 │   ├── DaemonClient.h/cpp    async socket client: subscribe stream with
 │   │                         reconnect, non-blocking commands
 │   ├── RecorderBackend.h/cpp C++ bridge: daemon state, device discovery,

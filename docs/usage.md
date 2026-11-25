@@ -178,7 +178,21 @@ the file or folder in your default application.
 
 `remcorderctl watch` prints newline-delimited JSON. The first two lines give the current recorder state and latest keystroke snapshot. The command then prints changes until you interrupt it or the daemon closes the connection. See the [daemon control protocol](../STACK.txt) for the event format.
 
-Bind `remcorderctl toggle` to a compositor shortcut. For example, in Hyprland:
+## Global shortcuts
+
+**Recording → Shortcuts → Set up shortcuts** registers two shortcuts through the
+desktop's global shortcuts portal: start or stop recording, and pause or resume.
+The desktop shows a dialog to pick the keys, with Meta+Shift+R and Meta+Shift+P
+suggested. Afterwards the app lists the keys it got; **Change keys** opens the
+desktop's shortcut settings and **Turn off** removes them. The shortcuts act
+like the record and pause buttons, countdown and portal picker included.
+
+Portal shortcuts only fire while the app runs, so keep it in the tray. **Start
+at login** writes `~/.config/autostart/remcorder-tray.desktop`, the same file
+`make tray` installs.
+
+Without the portal, bind `remcorderctl toggle` to a compositor shortcut. For
+example, in Hyprland:
 
 ```ini
 bind = SUPER SHIFT, R, exec, remcorderctl toggle
