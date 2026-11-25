@@ -31,6 +31,8 @@ qt_add_executable(remcorder
     app/AnnotationCanvas.h
     app/main.cpp
     app/Branding.h
+    app/DaemonClient.cpp
+    app/DaemonClient.h
     app/RecorderBackend.cpp
     app/RecorderBackend.h
     app/SingleInstance.cpp
@@ -151,7 +153,7 @@ install(TARGETS remcorder
     RUNTIME DESTINATION bin
 )
 
-option(REMCORDER_BUILD_TESTS "Build annotation tests" OFF)
+option(REMCORDER_BUILD_TESTS "Build the Qt tests" OFF)
 if(REMCORDER_BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
@@ -172,4 +174,12 @@ if(REMCORDER_BUILD_TESTS)
     add_test(NAME annotations COMMAND annotation-tests)
     set_tests_properties(annotations PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+
+    qt_add_executable(daemonclient-tests
+        tests/daemonclient.cpp
+        app/DaemonClient.cpp app/DaemonClient.h
+    )
+    target_include_directories(daemonclient-tests PRIVATE app)
+    target_link_libraries(daemonclient-tests PRIVATE Qt6::Test Qt6::Network)
+    add_test(NAME daemonclient COMMAND daemonclient-tests)
 endif()

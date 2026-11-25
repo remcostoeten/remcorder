@@ -10,6 +10,7 @@ Card {
     property bool fresh: false
     property bool renaming: false
     property string renameError: ""
+    property bool renamePending: false
     property var info: ({})
 
     signal trimRequested(string path)
@@ -34,8 +35,21 @@ Card {
         if (wanted.length === 0 || wanted === info.baseName)
             return
         renameError = backend.renameLastRecording(wanted)
+        renamePending = renameError.length === 0
         if (renameError.length > 0)
             renameErrorTimer.restart()
+    }
+
+    Connections {
+        target: backend
+        function onRenameFinished(error) {
+            if (!card.renamePending)
+                return
+            card.renamePending = false
+            card.renameError = error
+            if (error.length > 0)
+                renameErrorTimer.restart()
+        }
     }
 
     function cancelRename() {

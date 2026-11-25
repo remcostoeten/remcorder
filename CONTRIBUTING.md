@@ -30,7 +30,7 @@ the app nor starting the daemon begins a recording.
 | `overlay/` | Standalone QML recording indicator |
 | `packaging/` | Arch package, desktop entries, icons, and KWin rules |
 | `systemd/` | User service units |
-| `tests/` | Qt annotation tests |
+| `tests/` | Qt tests for annotations and the daemon client |
 
 ## Before opening a pull request
 

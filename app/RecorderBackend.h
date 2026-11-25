@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DaemonClient.h"
+
 #include <QAudioFormat>
 #include <QElapsedTimer>
 #include <QObject>
@@ -27,7 +29,7 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
     Q_PROPERTY(QString initialTrimPath READ initialTrimPath CONSTANT)
     Q_PROPERTY(bool startHidden READ startHidden CONSTANT)
-    Q_PROPERTY(qint64 durationSeconds READ durationSeconds NOTIFY stateChanged)
+    Q_PROPERTY(qint64 durationSeconds READ durationSeconds NOTIFY durationChanged)
     Q_PROPERTY(QString outputFile READ outputFile NOTIFY stateChanged)
     Q_PROPERTY(QString lastOutputFile READ lastOutputFile NOTIFY stateChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorChanged)
@@ -176,7 +178,6 @@ public:
     Q_INVOKABLE void stopRecording();
     Q_INVOKABLE void discardRecording();
     Q_INVOKABLE void togglePause();
-    Q_INVOKABLE void refreshState();
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void startService();
     Q_INVOKABLE void chooseOutputDirectory();
@@ -209,6 +210,8 @@ public:
 
 signals:
     void stateChanged();
+    void durationChanged();
+    void renameFinished(const QString &error);
     void serviceAvailableChanged();
     void devicesChanged();
     void settingsChanged();
@@ -227,11 +230,11 @@ signals:
     void recordingSaved(const QString &path);
 
 private:
-    bool request(const QJsonObject &payload,
-                 QJsonObject *response,
-                 bool showTransportError,
-                 int timeoutMilliseconds = 1200);
-    void applyResponse(const QJsonObject &response);
+    void sendCommand(const QJsonObject &payload,
+                     int timeoutMilliseconds,
+                     DaemonClient::Callback done = {});
+    void applyState(const QJsonObject &state);
+    void tickClock();
     void setError(const QString &message);
     void setServiceAvailable(bool available);
     void loadSettings();
@@ -248,7 +251,6 @@ private:
     void beginCountdown();
     bool prepareCaptureSelection();
     void abandonCaptureSelection();
-    void setPollInterval(int milliseconds);
     void playCue(const QList<QPair<double, int>> &tones);
     void releaseCueSink();
     void playStartCue();
@@ -263,14 +265,14 @@ private:
     QString trimOutputPath(const QString &source, bool motionBlur) const;
     QStringList videoEncoderOptions(QString *encoder) const;
     QString socketPath() const;
-    QString keystrokePath() const;
-    void syncKeystrokePolling();
+    void syncKeystrokes();
     void syncClickHighlight();
     bool clickEffectArmed() const;
     void armClickEffect(bool armed);
     void seedClickEffectDefaults() const;
     void pushKeystrokeOptions();
-    void pollKeystrokes();
+    void applyKeystrokes(const QJsonObject &snapshot);
+    void processKeystrokes();
     void clearKeystrokes();
     QVariantList discover(const QString &argument, bool inputs) const;
     void syncMicMonitor();
@@ -320,10 +322,11 @@ private:
     QVariantList m_keystrokeTokens;
     bool m_keystrokesVisible = false;
     QString m_keystrokeError;
-    QByteArray m_keystrokeRaw;
+    QJsonObject m_keystrokeSnapshot;
+    QJsonObject m_keystrokeProcessed;
     qint64 m_keystrokeUpdatedMs = 0;
     int m_keystrokeHoldMs = 2500;
-    QTimer *m_keystrokeTimer = nullptr;
+    QTimer *m_keystrokeFadeTimer = nullptr;
     bool m_highlightClicks = false;
     bool m_clickEffectLoadedHere = false;
     bool m_clickHighlightActive = false;
@@ -343,7 +346,14 @@ private:
     QVariantList m_recentRecordings;
     QString m_lastNotificationPath;
 
-    bool m_requestInFlight = false;
+    DaemonClient *m_daemon = nullptr;
+    bool m_serviceStartRequested = false;
+    bool m_profilePushInFlight = false;
+    QString m_daemonError;
+    QTimer *m_errorTimer = nullptr;
+    QTimer *m_clockTimer = nullptr;
+    QElapsedTimer m_elapsedClock;
+    qint64 m_elapsedBaseMs = 0;
 
     bool m_micMonitorEnabled = false;
     bool m_micPlaybackEnabled = false;
@@ -361,7 +371,6 @@ private:
     QIODevice *m_cueBuffer = nullptr;
     QElapsedTimer m_micPeakAge;
 
-    QTimer *m_pollTimer = nullptr;
     QTimer *m_profileTimer = nullptr;
     QJsonObject m_pushedProfile;
     QSystemTrayIcon *m_tray = nullptr;

@@ -23,13 +23,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
 #include <QMediaDevices>
 #include <QMenu>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QRegularExpression>
-#include <QScopeGuard>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
@@ -169,19 +167,32 @@ RecorderBackend::RecorderBackend(QObject *parent)
     connect(this, &RecorderBackend::settingsChanged, this, &RecorderBackend::scheduleProfilePush);
     connect(this, &RecorderBackend::countdownChanged, this, &RecorderBackend::updateTray);
 
-    m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(1000);
-    connect(m_pollTimer, &QTimer::timeout, this, &RecorderBackend::refreshState);
-    m_pollTimer->start();
+    m_clockTimer = new QTimer(this);
+    m_clockTimer->setInterval(250);
+    connect(m_clockTimer, &QTimer::timeout, this, &RecorderBackend::tickClock);
+
+    m_errorTimer = new QTimer(this);
+    m_errorTimer->setSingleShot(true);
+    m_errorTimer->setInterval(8000);
+    connect(m_errorTimer, &QTimer::timeout, this, [this] {
+        if (m_errorMessage != m_daemonError)
+            setError({});
+    });
+
+    m_daemon = new DaemonClient(socketPath(), this);
+    connect(m_daemon, &DaemonClient::stateReceived, this, &RecorderBackend::applyState);
+    connect(m_daemon, &DaemonClient::keysReceived, this, &RecorderBackend::applyKeystrokes);
+    connect(m_daemon, &DaemonClient::connectedChanged, this, &RecorderBackend::setServiceAvailable);
+    connect(m_daemon, &DaemonClient::attemptFailed, this, [this] {
+        if (m_serviceStartRequested)
+            return;
+        m_serviceStartRequested = true;
+        startService();
+    });
 
     QTimer::singleShot(0, this, [this] {
         refreshDevices();
-        QJsonObject response;
-        if (!request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false)) {
-            startService();
-        } else {
-            applyResponse(response);
-        }
+        m_daemon->start();
     });
 }
 
@@ -368,7 +379,7 @@ void RecorderBackend::setShowKeystrokes(bool value)
     saveSetting(QStringLiteral("showKeystrokes"), value);
     if (!value)
         clearKeystrokes();
-    syncKeystrokePolling();
+    syncKeystrokes();
     pushKeystrokeOptions();
     updateTray();
     emit settingsChanged();
@@ -595,16 +606,14 @@ void RecorderBackend::pushKeystrokeOptions()
 {
     if (!m_recording)
         return;
-    QJsonObject response;
     const QJsonObject options{
         {QStringLiteral("keystrokes"), m_showKeystrokes},
         {QStringLiteral("keystroke_hold"), m_keystrokeHoldSeconds},
     };
-    if (request({
-            {QStringLiteral("action"), QStringLiteral("keystrokes")},
-            {QStringLiteral("options"), options},
-        }, &response, false))
-        applyResponse(response);
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("keystrokes")},
+        {QStringLiteral("options"), options},
+    }, 1500);
 }
 
 void RecorderBackend::setKeystrokeHoldSeconds(double value)
@@ -618,32 +627,27 @@ void RecorderBackend::setKeystrokeHoldSeconds(double value)
     emit settingsChanged();
 }
 
-QString RecorderBackend::keystrokePath() const
+void RecorderBackend::syncKeystrokes()
 {
-    return QFileInfo(socketPath()).dir().filePath(QStringLiteral("keys.json"));
-}
-
-void RecorderBackend::syncKeystrokePolling()
-{
-    const bool wanted = m_recording && m_showKeystrokes;
-    if (!wanted) {
-        if (m_keystrokeTimer)
-            m_keystrokeTimer->stop();
-        clearKeystrokes();
+    if (m_recording && m_showKeystrokes) {
+        processKeystrokes();
         return;
     }
-    if (!m_keystrokeTimer) {
-        m_keystrokeTimer = new QTimer(this);
-        m_keystrokeTimer->setInterval(50);
-        connect(m_keystrokeTimer, &QTimer::timeout, this, &RecorderBackend::pollKeystrokes);
-    }
-    if (!m_keystrokeTimer->isActive())
-        m_keystrokeTimer->start();
+    if (m_keystrokeFadeTimer)
+        m_keystrokeFadeTimer->stop();
+    clearKeystrokes();
+}
+
+void RecorderBackend::applyKeystrokes(const QJsonObject &snapshot)
+{
+    m_keystrokeSnapshot = snapshot;
+    if (m_recording && m_showKeystrokes)
+        processKeystrokes();
 }
 
 void RecorderBackend::clearKeystrokes()
 {
-    m_keystrokeRaw.clear();
+    m_keystrokeProcessed = {};
     m_keystrokeCutoffId = 0;
     const bool hadContent = !m_keystrokeTokens.isEmpty() || m_keystrokesVisible;
     m_keystrokeTokens.clear();
@@ -652,17 +656,12 @@ void RecorderBackend::clearKeystrokes()
         emit keystrokesChanged();
 }
 
-void RecorderBackend::pollKeystrokes()
+void RecorderBackend::processKeystrokes()
 {
-    QFile file(keystrokePath());
-    QByteArray raw;
-    if (file.open(QIODevice::ReadOnly))
-        raw = file.readAll();
-
     bool changed = false;
-    if (raw != m_keystrokeRaw) {
-        m_keystrokeRaw = raw;
-        const QJsonObject snapshot = QJsonDocument::fromJson(raw).object();
+    if (m_keystrokeSnapshot != m_keystrokeProcessed) {
+        m_keystrokeProcessed = m_keystrokeSnapshot;
+        const QJsonObject &snapshot = m_keystrokeSnapshot;
         QVariantList tokens;
         for (const QJsonValue &entry : snapshot.value(QStringLiteral("tokens")).toArray()) {
             const QJsonObject token = entry.toObject();
@@ -706,6 +705,15 @@ void RecorderBackend::pollKeystrokes()
             m_keystrokeCutoffId = qMax(m_keystrokeCutoffId, token.toMap().value(QStringLiteral("tokenId")).toLongLong());
         m_keystrokeTokens.clear();
         changed = true;
+    }
+    if (m_keystrokesVisible) {
+        if (!m_keystrokeFadeTimer) {
+            m_keystrokeFadeTimer = new QTimer(this);
+            m_keystrokeFadeTimer->setSingleShot(true);
+            connect(m_keystrokeFadeTimer, &QTimer::timeout, this, &RecorderBackend::processKeystrokes);
+        }
+        const qint64 remaining = m_keystrokeUpdatedMs + m_keystrokeHoldMs - QDateTime::currentMSecsSinceEpoch();
+        m_keystrokeFadeTimer->start(int(qBound(qint64(0), remaining, qint64(m_keystrokeHoldMs))) + 20);
     }
     if (changed)
         emit keystrokesChanged();
@@ -775,33 +783,24 @@ void RecorderBackend::beginCountdown()
 
 bool RecorderBackend::prepareCaptureSelection()
 {
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("prepare-selection")}}, &response, true, 4000)) {
-        m_startAfterSelection = false;
-        return false;
-    }
     m_startAfterSelection = true;
-    applyResponse(response);
-    if (!m_choosingSource) {
-        m_startAfterSelection = false;
-        return false;
-    }
-    setPollInterval(200);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("prepare-selection")}}, 4000,
+                [this](const DaemonReply &reply) {
+                    if (!m_startAfterSelection)
+                        return;
+                    const bool selecting = reply.state.value(QStringLiteral("selecting")).toBool();
+                    if (reply.ok && selecting)
+                        return;
+                    m_startAfterSelection = false;
+                    beginCountdown();
+                });
     return true;
 }
 
 void RecorderBackend::abandonCaptureSelection()
 {
     m_startAfterSelection = false;
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("cancel-selection")}}, &response, true, 4000))
-        applyResponse(response);
-}
-
-void RecorderBackend::setPollInterval(int milliseconds)
-{
-    if (m_pollTimer && m_pollTimer->interval() != milliseconds)
-        m_pollTimer->setInterval(milliseconds);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("cancel-selection")}}, 4000);
 }
 
 void RecorderBackend::cancelCountdown()
@@ -872,17 +871,21 @@ void RecorderBackend::pushProfile()
     }
     if (profile == m_pushedProfile)
         return;
-    QJsonObject response;
-    if (request({
-            {QStringLiteral("action"), QStringLiteral("configure")},
-            {QStringLiteral("options"), profile},
-        }, &response, false)
-        || response.contains(QStringLiteral("ok"))) {
-        m_pushedProfile = profile;
+    if (m_profilePushInFlight) {
+        scheduleProfilePush();
         return;
     }
-    if (m_serviceAvailable)
-        scheduleProfilePush();
+    m_profilePushInFlight = true;
+    m_daemon->send({
+        {QStringLiteral("action"), QStringLiteral("configure")},
+        {QStringLiteral("options"), profile},
+    }, [this, profile](const DaemonReply &reply) {
+        m_profilePushInFlight = false;
+        if (reply.delivered)
+            m_pushedProfile = profile;
+        else if (m_serviceAvailable)
+            scheduleProfilePush();
+    });
 }
 
 void RecorderBackend::beginRecording()
@@ -893,14 +896,11 @@ void RecorderBackend::beginRecording()
     QJsonObject options = recordingOptions();
     if (m_captureSource == QStringLiteral("portal"))
         options.insert(QStringLiteral("restore_portal_session"), m_selectionReady);
-    QJsonObject response;
     m_activeCodec = options.value(QStringLiteral("codec")).toString();
-    if (request({
-            {QStringLiteral("action"), QStringLiteral("start")},
-            {QStringLiteral("options"), options},
-        }, &response, true)) {
-        applyResponse(response);
-    }
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("start")},
+        {QStringLiteral("options"), options},
+    }, 3000);
 }
 
 void RecorderBackend::stopRecording()
@@ -909,9 +909,7 @@ void RecorderBackend::stopRecording()
         cancelCountdown();
         return;
     }
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("stop")}}, &response, true, 13000))
-        applyResponse(response);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("stop")}}, 13000);
 }
 
 void RecorderBackend::discardRecording()
@@ -920,33 +918,24 @@ void RecorderBackend::discardRecording()
         cancelCountdown();
         return;
     }
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("discard")}}, &response, true, 13000))
+    if (!m_recording)
         return;
-    const bool wasRecording = m_recording;
-    applyResponse(response);
-    if (wasRecording && !m_recording) {
-        playDiscardCue();
-        m_lastNotificationPath.clear();
-        if (m_tray)
-            m_tray->showMessage(QStringLiteral("Recording discarded"),
-                                QStringLiteral("Nothing was saved."),
-                                QSystemTrayIcon::Information, 4000);
-    }
+    sendCommand({{QStringLiteral("action"), QStringLiteral("discard")}}, 13000,
+                [this](const DaemonReply &reply) {
+                    if (!reply.ok || reply.state.value(QStringLiteral("recording")).toBool())
+                        return;
+                    playDiscardCue();
+                    m_lastNotificationPath.clear();
+                    if (m_tray)
+                        m_tray->showMessage(QStringLiteral("Recording discarded"),
+                                            QStringLiteral("Nothing was saved."),
+                                            QSystemTrayIcon::Information, 4000);
+                });
 }
 
 void RecorderBackend::togglePause()
 {
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("toggle-pause")}}, &response, true))
-        applyResponse(response);
-}
-
-void RecorderBackend::refreshState()
-{
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false))
-        applyResponse(response);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("toggle-pause")}}, 1500);
 }
 
 void RecorderBackend::refreshDevices()
@@ -979,14 +968,10 @@ void RecorderBackend::startService()
     QProcess::startDetached(QStringLiteral("systemctl"),
                             {QStringLiteral("--user"), QStringLiteral("start"),
                              QStringLiteral("remcorder.service")});
-    QTimer::singleShot(900, this, [this] {
-        QJsonObject response;
-        if (request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false)) {
-            applyResponse(response);
-            setError({});
-        } else {
+    m_daemon->reconnect();
+    QTimer::singleShot(4000, this, [this] {
+        if (!m_serviceAvailable)
             setError(QStringLiteral("The recorder service is unavailable. Install it with “make install”, then try again."));
-        }
     });
 }
 
@@ -1373,23 +1358,28 @@ QString RecorderBackend::renameLastRecording(const QString &name)
     if (trimmed.contains(QLatin1Char('/')))
         return QStringLiteral("Use a plain file name without slashes.");
     const QString previous = m_lastOutputFile;
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("rename")},
-                  {QStringLiteral("path"), trimmed}},
-                 &response, true))
-        return m_errorMessage.isEmpty() ? QStringLiteral("The recording could not be renamed.") : m_errorMessage;
-    applyResponse(response);
-    if (m_lastOutputFile == previous)
-        return {};
-    if (m_lastNotificationPath == previous)
-        m_lastNotificationPath = m_lastOutputFile;
-    const int recentIndex = m_recentRecordings.indexOf(QVariant(previous));
-    if (recentIndex >= 0) {
-        m_recentRecordings[recentIndex] = m_lastOutputFile;
-        saveSetting(QStringLiteral("recentRecordings"), m_recentRecordings);
-        emit recentRecordingsChanged();
-        updateRecentMenu();
-    }
+    sendCommand({{QStringLiteral("action"), QStringLiteral("rename")},
+                 {QStringLiteral("path"), trimmed}},
+                1500,
+                [this, previous](const DaemonReply &reply) {
+                    if (!reply.ok) {
+                        emit renameFinished(reply.error);
+                        return;
+                    }
+                    const QString renamed = reply.state.value(QStringLiteral("last_output_file")).toString();
+                    if (!renamed.isEmpty() && renamed != previous) {
+                        if (m_lastNotificationPath == previous)
+                            m_lastNotificationPath = renamed;
+                        const int recentIndex = m_recentRecordings.indexOf(QVariant(previous));
+                        if (recentIndex >= 0) {
+                            m_recentRecordings[recentIndex] = renamed;
+                            saveSetting(QStringLiteral("recentRecordings"), m_recentRecordings);
+                            emit recentRecordingsChanged();
+                            updateRecentMenu();
+                        }
+                    }
+                    emit renameFinished({});
+                });
     return {};
 }
 
@@ -1433,70 +1423,26 @@ QString RecorderBackend::formatDuration(qint64 seconds) const
         .arg(remaining, 2, 10, QLatin1Char('0'));
 }
 
-bool RecorderBackend::request(const QJsonObject &payload,
-                              QJsonObject *response,
-                              bool showTransportError,
-                              int timeoutMilliseconds)
+void RecorderBackend::sendCommand(const QJsonObject &payload,
+                                  int timeoutMilliseconds,
+                                  DaemonClient::Callback done)
 {
-    if (m_requestInFlight)
-        return false;
-    m_requestInFlight = true;
-    const auto release = qScopeGuard([this] { m_requestInFlight = false; });
-
-    QLocalSocket socket;
-    socket.connectToServer(socketPath(), QIODevice::ReadWrite);
-    if (!socket.waitForConnected(250)) {
-        setServiceAvailable(false);
-        if (showTransportError)
-            setError(QStringLiteral("The recorder service is not running."));
-        return false;
-    }
-
-    QByteArray message = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    message.append('\n');
-    socket.write(message);
-    if (!socket.waitForBytesWritten(250)) {
-        if (showTransportError)
-            setError(QStringLiteral("Could not send the command to the recorder."));
-        return false;
-    }
-
-    QElapsedTimer budget;
-    budget.start();
-    QByteArray data;
-    while (!data.contains('\n')) {
-        const int remaining = timeoutMilliseconds - static_cast<int>(budget.elapsed());
-        if (remaining <= 0)
-            break;
-        if (!socket.waitForReadyRead(qMin(remaining, 200))) {
-            if (socket.state() != QLocalSocket::ConnectedState)
-                break;
-            continue;
+    m_daemon->send(payload, [this, done](const DaemonReply &reply) {
+        if (reply.delivered && !m_daemon->connected())
+            applyState(reply.state);
+        if (reply.ok) {
+            if (m_errorMessage != m_daemonError && m_serviceAvailable)
+                setError({});
+        } else {
+            setError(reply.error);
         }
-        data += socket.readAll();
-    }
-    const QJsonDocument document = QJsonDocument::fromJson(data);
-    if (!document.isObject()) {
-        if (showTransportError)
-            setError(QStringLiteral("The recorder returned an unreadable response."));
-        return false;
-    }
-
-    *response = document.object();
-    setServiceAvailable(true);
-    const bool ok = response->value(QStringLiteral("ok")).toBool();
-    if (!ok) {
-        setError(response->value(QStringLiteral("error")).toString(QStringLiteral("Recording command failed.")));
-        applyResponse(*response);
-        return false;
-    }
-    setError({});
-    return true;
+        if (done)
+            done(reply);
+    }, timeoutMilliseconds);
 }
 
-void RecorderBackend::applyResponse(const QJsonObject &response)
+void RecorderBackend::applyState(const QJsonObject &state)
 {
-    const QJsonObject state = response.value(QStringLiteral("state")).toObject();
     const bool wasRecording = m_recording;
     const QString previousLast = m_lastOutputFile;
 
@@ -1505,35 +1451,46 @@ void RecorderBackend::applyResponse(const QJsonObject &response)
 
     m_recording = state.value(QStringLiteral("recording")).toBool();
     m_paused = state.value(QStringLiteral("paused")).toBool();
-    m_durationSeconds = state.value(QStringLiteral("duration_seconds")).toInteger();
     m_outputFile = state.value(QStringLiteral("output_file")).toString();
     m_lastOutputFile = state.value(QStringLiteral("last_output_file")).toString();
     m_awaitingFirstFrame = state.value(QStringLiteral("awaiting_first_frame")).toBool();
     m_choosingSource = state.value(QStringLiteral("selecting")).toBool();
     m_selectionReady = state.value(QStringLiteral("selection_ready")).toBool();
 
+    m_elapsedBaseMs = state.contains(QStringLiteral("elapsed_ms"))
+        ? state.value(QStringLiteral("elapsed_ms")).toInteger()
+        : state.value(QStringLiteral("duration_seconds")).toInteger() * 1000;
+    m_elapsedClock.restart();
+    if (m_recording && !m_paused && !m_awaitingFirstFrame)
+        m_clockTimer->start();
+    else
+        m_clockTimer->stop();
+    const qint64 seconds = m_elapsedBaseMs / 1000;
+    if (seconds != m_durationSeconds) {
+        m_durationSeconds = seconds;
+        emit durationChanged();
+    }
+
     const QString stateError = state.value(QStringLiteral("last_error")).toString();
-    if (!stateError.isEmpty())
-        setError(stateError);
+    if (stateError != m_daemonError) {
+        const QString previousError = std::exchange(m_daemonError, stateError);
+        if (!stateError.isEmpty())
+            setError(stateError);
+        else if (m_errorMessage == previousError)
+            setError({});
+    }
 
     emit stateChanged();
     updateTray();
-    syncKeystrokePolling();
+    syncKeystrokes();
     syncClickHighlight();
 
     if (wasChoosingSource && !m_choosingSource) {
-        setPollInterval(1000);
         const bool wanted = m_startAfterSelection;
         m_startAfterSelection = false;
-        // applyResponse runs inside a daemon request; queue so the next one is not refused.
         if (wanted && m_selectionReady)
             QTimer::singleShot(0, this, &RecorderBackend::beginCountdown);
     }
-
-    if (m_recording && m_awaitingFirstFrame)
-        setPollInterval(200);
-    else if (!m_choosingSource)
-        setPollInterval(1000);
 
     if (!wasCapturing && m_recording && !m_awaitingFirstFrame) {
         setMicPlaybackEnabled(false);
@@ -1550,8 +1507,24 @@ void RecorderBackend::applyResponse(const QJsonObject &response)
     }
 }
 
+void RecorderBackend::tickClock()
+{
+    const qint64 seconds = (m_elapsedBaseMs + m_elapsedClock.elapsed()) / 1000;
+    if (seconds == m_durationSeconds)
+        return;
+    m_durationSeconds = seconds;
+    emit durationChanged();
+    updateTray();
+}
+
 void RecorderBackend::setError(const QString &message)
 {
+    if (m_errorTimer) {
+        if (message.isEmpty() || message == m_daemonError || !m_serviceAvailable)
+            m_errorTimer->stop();
+        else
+            m_errorTimer->start();
+    }
     if (message == m_errorMessage)
         return;
     m_errorMessage = message;
@@ -1564,6 +1537,8 @@ void RecorderBackend::setServiceAvailable(bool available)
         return;
     m_serviceAvailable = available;
     if (available) {
+        m_daemonError.clear();
+        setError({});
         m_pushedProfile = {};
         scheduleProfilePush();
     }

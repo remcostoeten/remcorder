@@ -84,6 +84,9 @@ CONTROL PLANE
   (~/.config/remcorder/profile.json). Precedence: daemon flags, then the
   profile, then options on a single start.
   See internal/control/control.go for the request, response, and event types.
+  The Qt app holds one subscription open and sends each command on its own
+  connection without waiting on the UI thread. It no longer polls status or
+  reads keys.json.
 
 STATE PLANE (one-way, read-only for consumers)
   The daemon atomically rewrites a JSON snapshot in the runtime dir on every
@@ -117,7 +120,9 @@ DESIGN RULES ENFORCED BY THE LAYOUT
 remcorder/
 ├── app/                      Qt 6 control center
 │   ├── main.cpp              entry point, tray/--trim flag handling
-│   ├── RecorderBackend.h/cpp C++ bridge: socket calls, device discovery,
+│   ├── DaemonClient.h/cpp    async socket client: subscribe stream with
+│   │                         reconnect, non-blocking commands
+│   ├── RecorderBackend.h/cpp C++ bridge: daemon state, device discovery,
 │   │                         pactl mic control, ffmpeg jobs, QSettings
 │   └── qml/Main.qml          main window UI
 ├── cmd/
