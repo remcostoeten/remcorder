@@ -96,6 +96,7 @@ remcorderctl --delay 3s start
 remcorderctl --open-dir stop
 remcorderctl --json status
 remcorderctl configure -fps 30 -quality high
+remcorderctl watch
 remcorder --trim /path/to/video.mp4
 ```
 

@@ -64,13 +64,26 @@ Four processes, deliberately decoupled so the recorder never dies with the UI.
 CONTROL PLANE
   Socket: $XDG_RUNTIME_DIR/remcorder/remcorder.sock
           (override with $REMCORDER_SOCKET; falls back to /tmp/remcorder-$UID/)
-  Protocol: one JSON Request in, one JSON Response out, per connection.
-  Actions: status | start | stop | discard | toggle | pause | resume | toggle-pause
-           | prepare-selection | cancel-selection | rename | configure
+  The daemon reads one JSON request per connection. Command actions get one
+  JSON response.
+  The socket accepts these actions.
+    status | start | stop | discard | keystrokes | toggle | pause | resume |
+    toggle-pause | prepare-selection | cancel-selection | rename | configure |
+    subscribe
+  Send {"action":"subscribe"} to open a stream of newline-delimited JSON events.
+  The daemon sends the current state and latest keystrokes in that order, then
+  sends an event each time the recorder or keystroke monitor publishes a change.
+  A state event has the shape {"type":"state","state":<recorder.State>}.
+  A keys event has the shape {"type":"keys","keys":<keystrokes.Snapshot>}.
+  The initial keys snapshot has an empty tokens array if no snapshot has been
+  published. State includes elapsed_ms, the recorded milliseconds excluding
+  pauses. Clients can advance the clock locally after the first frame while
+  recording is active and unpaused.
+  The daemon closes the stream on shutdown or when a subscriber falls behind.
   configure merges StartOptions into the saved profile
   (~/.config/remcorder/profile.json). Precedence: daemon flags, then the
   profile, then options on a single start.
-  Defined in internal/control/control.go — shared by daemon, CLI, and GUI.
+  See internal/control/control.go for the request, response, and event types.
 
 STATE PLANE (one-way, read-only for consumers)
   The daemon atomically rewrites a JSON snapshot in the runtime dir on every
@@ -113,7 +126,7 @@ remcorder/
 ├── internal/
 │   ├── recorder/             capture engine + lifecycle (has unit tests)
 │   ├── keystrokes/           evdev reader + chord folding (has unit tests)
-│   └── control/              socket path resolution + request/response types
+│   └── control/              socket path resolution + protocol types
 ├── overlay/
 │   ├── main.qml              click-through "recording" indicator
 │   └── KeystrokeOverlay.qml  click-through keystroke chips (opt-in)

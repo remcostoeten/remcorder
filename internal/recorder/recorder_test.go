@@ -108,7 +108,7 @@ func TestDurationExcludesPausedTime(t *testing.T) {
 	now := time.Now()
 	engine := &Recorder{
 		cmd:       &exec.Cmd{Process: &os.Process{Pid: 123}},
-		startedAt: now.Add(-10 * time.Second),
+		startedAt: now.Add(-10375 * time.Millisecond),
 		paused:    true,
 		pausedAt:  now.Add(-2 * time.Second),
 		pausedFor: 3 * time.Second,
@@ -117,6 +117,9 @@ func TestDurationExcludesPausedTime(t *testing.T) {
 	state := engine.stateLocked(now)
 	if state.DurationSeconds != 5 {
 		t.Fatalf("DurationSeconds = %d, want 5", state.DurationSeconds)
+	}
+	if state.ElapsedMS != 5375 {
+		t.Fatalf("ElapsedMS = %d, want 5375", state.ElapsedMS)
 	}
 	if !state.Paused {
 		t.Fatal("Paused = false, want true")

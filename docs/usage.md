@@ -149,6 +149,7 @@ remcorderctl discard                  # stop and delete the file instead of keep
 remcorderctl toggle
 remcorderctl rename "demo take"       # rename the last recording; the extension is kept
 remcorderctl --json status
+remcorderctl watch
 remcorderctl --delay 3s start
 remcorderctl --open stop              # open the recording when it stops
 remcorderctl --open-dir stop          # open the recording's folder when it stops
@@ -169,6 +170,8 @@ recording. The profile lives in `~/.config/remcorder/profile.json`.
 can switch windows before capture begins. `--open`/`--open-dir` only fire on
 `stop`/`toggle` calls that actually end a recording, and use `xdg-open` to launch
 the file or folder in your default application.
+
+`remcorderctl watch` prints newline-delimited JSON. The first two lines give the current recorder state and latest keystroke snapshot. The command then prints changes until you interrupt it or the daemon closes the connection. See the [daemon control protocol](../STACK.txt) for the event format.
 
 Bind `remcorderctl toggle` to a compositor shortcut. For example, in Hyprland:
 

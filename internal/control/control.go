@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/remcostoeten/remcorder/internal/keystrokes"
 	"github.com/remcostoeten/remcorder/internal/recorder"
 )
 
@@ -28,12 +29,15 @@ const (
 	ActionCancelPrep  Action = "cancel-selection"
 	ActionRename      Action = "rename"
 	ActionConfigure   Action = "configure"
+	ActionSubscribe   Action = "subscribe"
 )
 
 func (action Action) Valid() bool {
 	switch action {
 	case ActionStatus, ActionStart, ActionStop, ActionDiscard, ActionKeystrokes, ActionToggle, ActionPause, ActionResume, ActionTogglePause,
 		ActionPrepare, ActionCancelPrep, ActionRename, ActionConfigure:
+		return true
+	case ActionSubscribe:
 		return true
 	default:
 		return false
@@ -51,6 +55,12 @@ type Response struct {
 	State   recorder.State         `json:"state"`
 	Profile *recorder.StartOptions `json:"profile,omitempty"`
 	Error   string                 `json:"error,omitempty"`
+}
+
+type Event struct {
+	Type  string               `json:"type"`
+	State *recorder.State      `json:"state,omitempty"`
+	Keys  *keystrokes.Snapshot `json:"keys,omitempty"`
 }
 
 func DefaultSocketPath() (string, error) {

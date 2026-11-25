@@ -68,6 +68,7 @@ type State struct {
 	StartedAt          string  `json:"started_at,omitempty"`
 	ObservedAt         string  `json:"observed_at"`
 	DurationSeconds    int64   `json:"duration_seconds"`
+	ElapsedMS          int64   `json:"elapsed_ms"`
 	OutputFile         string  `json:"output_file,omitempty"`
 	LastOutputFile     string  `json:"last_output_file,omitempty"`
 	PID                int     `json:"pid,omitempty"`
@@ -622,7 +623,9 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		state.OutputFile = r.output
 		state.PID = r.cmd.Process.Pid
 		if !r.awaitingFirstFrame {
-			state.DurationSeconds = max(0, int64((now.Sub(r.startedAt)-pausedFor)/time.Second))
+			elapsed := max(0, now.Sub(r.startedAt)-pausedFor)
+			state.DurationSeconds = int64(elapsed / time.Second)
+			state.ElapsedMS = elapsed.Milliseconds()
 		}
 	}
 	return state

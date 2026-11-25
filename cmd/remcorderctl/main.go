@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +36,7 @@ func main() {
 	codec := flag.String("codec", "", "video codec")
 	quality := flag.String("quality", "", "recording quality")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|configure|rename <new-name>> [options]\n\n", os.Args[0])
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|configure|rename <new-name>|watch> [options]\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -46,8 +48,11 @@ func main() {
 		_ = flag.CommandLine.Parse(flag.Args()[1:])
 		arguments = flag.Args()
 	}
+	if action == "watch" {
+		action = control.ActionSubscribe
+	}
 	if !action.Valid() {
-		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, configure, or rename)", action))
+		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, configure, rename, or watch)", action))
 	}
 	renameTarget := ""
 	if action == control.ActionRename {
@@ -82,6 +87,13 @@ func main() {
 		exitError(fmt.Errorf("recording options only apply to configure, start and toggle, not %s", action))
 	}
 
+	if action == control.ActionSubscribe {
+		if err := watch(*socketPath, *timeout); err != nil {
+			exitDaemonError(err, *socketPath)
+		}
+		return
+	}
+
 	if action == control.ActionStart && *delay > 0 {
 		fmt.Printf("starting in %s…\n", delay.Round(time.Second))
 		time.Sleep(*delay)
@@ -89,10 +101,7 @@ func main() {
 
 	response, err := control.Call(*socketPath, control.Request{Action: action, Options: options, Path: renameTarget}, *timeout)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			exitError(fmt.Errorf("remcorder daemon is not running (socket %s is missing)", *socketPath))
-		}
-		exitError(err)
+		exitDaemonError(err, *socketPath)
 	}
 
 	if *asJSON {
@@ -120,6 +129,22 @@ func main() {
 	if !response.OK {
 		os.Exit(1)
 	}
+}
+
+func watch(socketPath string, timeout time.Duration) error {
+	conn, err := net.DialTimeout("unix", socketPath, timeout)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		return fmt.Errorf("set daemon deadline: %w", err)
+	}
+	if err := json.NewEncoder(conn).Encode(control.Request{Action: control.ActionSubscribe}); err != nil {
+		return fmt.Errorf("send daemon subscription: %w", err)
+	}
+	_, err = io.Copy(os.Stdout, conn)
+	return err
 }
 
 func openPath(path string) {
@@ -180,4 +205,11 @@ func formatDuration(seconds int64) string {
 func exitError(err error) {
 	fmt.Fprintln(os.Stderr, "remcorderctl:", err)
 	os.Exit(1)
+}
+
+func exitDaemonError(err error, socketPath string) {
+	if errors.Is(err, os.ErrNotExist) {
+		exitError(fmt.Errorf("remcorder daemon is not running (socket %s is missing)", socketPath))
+	}
+	exitError(err)
 }

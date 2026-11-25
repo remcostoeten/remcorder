@@ -92,6 +92,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	events := newEventHub()
 	monitor := keystrokes.NewMonitor(
 		keystrokes.Config{
 			Hold:      time.Duration(*keysHold * float64(time.Second)),
@@ -101,6 +102,7 @@ func main() {
 			if err := publishJSON(keysFile, snapshot); err != nil {
 				log.Printf("publish keystrokes: %v", err)
 			}
+			events.publish(control.Event{Type: "keys", Keys: &snapshot})
 		},
 	)
 	keys := newKeystrokeSwitch(monitor, func(err error) {
@@ -115,6 +117,7 @@ func main() {
 		if err := publishJSON(stateFile, state); err != nil {
 			log.Printf("publish state: %v", err)
 		}
+		events.publish(control.Event{Type: "state", State: &state})
 		if state.Keystrokes {
 			monitor.SetHold(time.Duration(state.KeystrokeHold * float64(time.Second)))
 		}
@@ -128,16 +131,10 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	var clients sync.WaitGroup
+	var requests sync.WaitGroup
 	go func() {
 		<-ctx.Done()
 		_ = listener.Close()
-
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer stopCancel()
-		if _, err := engine.Stop(stopCtx); err != nil && !errors.Is(err, recorder.ErrNotRecording) {
-			log.Printf("could not finalize active recording: %v", err)
-		}
 	}()
 
 	log.Printf("ready on %s; recordings go to %s", *socketPath, *outputDir)
@@ -151,13 +148,19 @@ func main() {
 			continue
 		}
 
-		clients.Add(1)
+		requests.Add(1)
 		go func() {
-			defer clients.Done()
-			handle(conn, engine)
+			defer requests.Done()
+			handle(conn, engine, events)
 		}()
 	}
-	clients.Wait()
+	requests.Wait()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	if _, err := engine.Stop(stopCtx); err != nil && !errors.Is(err, recorder.ErrNotRecording) {
+		log.Printf("could not finalize active recording: %v", err)
+	}
+	stopCancel()
+	events.close()
 }
 
 func reportKeyboards() {
@@ -231,15 +234,20 @@ func listen(socketPath string) (net.Listener, error) {
 	return listener, nil
 }
 
-func handle(conn net.Conn, engine *recorder.Recorder) {
-	defer conn.Close()
+func handle(conn net.Conn, engine *recorder.Recorder, events *eventHub) {
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var request control.Request
 	if err := json.NewDecoder(io.LimitReader(conn, 64<<10)).Decode(&request); err != nil {
 		writeResponse(conn, control.Response{OK: false, Error: "invalid request: " + err.Error()})
+		_ = conn.Close()
 		return
 	}
+	if request.Action == control.ActionSubscribe {
+		events.subscribe(conn, engine)
+		return
+	}
+	defer conn.Close()
 
 	var (
 		state   recorder.State
