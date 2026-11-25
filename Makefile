@@ -53,7 +53,8 @@ install: check ## Run checks, then install binaries, assets, and user services t
 	@scripts/install-summary.sh "$(PREFIX)"
 
 tray: install ## Install and autostart the tray app
-	install -Dm644 packaging/remcorder-tray.desktop "$(AUTOSTART_DIR)/remcorder-tray.desktop"
+	install -d "$(AUTOSTART_DIR)"
+	sed 's|^Exec=remcorder |Exec="$(PREFIX)/bin/remcorder" |' packaging/remcorder-tray.desktop > "$(AUTOSTART_DIR)/remcorder-tray.desktop"
 	pkill -x remcorder || true
 	setsid "$(PREFIX)/bin/remcorder" --tray >/dev/null 2>&1 < /dev/null &
 

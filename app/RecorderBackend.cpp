@@ -1027,17 +1027,19 @@ void RecorderBackend::setStartAtLogin(bool value)
             setError(QStringLiteral("Could not write %1.").arg(path));
             return;
         }
-        file.write("[Desktop Entry]\n"
-                   "Type=Application\n"
-                   "Name=Remcorder (tray)\n"
-                   "GenericName=Screen Recorder\n"
-                   "Comment=Keep Remcorder in the system tray, ready to record\n"
-                   "Exec=remcorder --tray\n"
-                   "Icon=remcorder\n"
-                   "Terminal=false\n"
-                   "Categories=AudioVideo;Recorder;\n"
-                   "NoDisplay=true\n"
-                   "X-GNOME-Autostart-enabled=true\n");
+        const QString entry = QStringLiteral("[Desktop Entry]\n"
+                                             "Type=Application\n"
+                                             "Name=Remcorder (tray)\n"
+                                             "GenericName=Screen Recorder\n"
+                                             "Comment=Keep Remcorder in the system tray, ready to record\n"
+                                             "Exec=\"%1\" --tray\n"
+                                             "Icon=remcorder\n"
+                                             "Terminal=false\n"
+                                             "Categories=AudioVideo;Recorder;\n"
+                                             "NoDisplay=true\n"
+                                             "X-GNOME-Autostart-enabled=true\n")
+                                  .arg(QCoreApplication::applicationFilePath());
+        file.write(entry.toUtf8());
     } else if (!QFile::remove(path)) {
         setError(QStringLiteral("Could not remove %1.").arg(path));
         return;
