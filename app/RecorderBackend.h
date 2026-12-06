@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DaemonClient.h"
+#include "ExportPresets.h"
 #include "GlobalShortcuts.h"
 
 #include <QAudioFormat>
@@ -8,10 +9,15 @@
 #include <QObject>
 #include <QJsonObject>
 #include <QProcess>
+#include <QDateTime>
+#include <QHash>
+#include <QTemporaryDir>
 #include <QSystemTrayIcon>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+
+#include <memory>
 
 class QAction;
 class QAudioSink;
@@ -211,7 +217,22 @@ public:
                                 double endSeconds,
                                 bool motionBlur,
                                 const QString &motionBlurStrength,
-                                double volume);
+                                double volume,
+                                const QString &format,
+                                int gifWidth,
+                                int gifFps,
+                                int sizeLimitMegabytes);
+    Q_INVOKABLE QVariantMap exportEstimate(const QString &source,
+                                           double sourceSeconds,
+                                           double startSeconds,
+                                           double endSeconds,
+                                           const QString &format,
+                                           int gifWidth,
+                                           int gifFps,
+                                           int sizeLimitMegabytes,
+                                           bool keepAudio,
+                                           const QVariantMap &media) const;
+    Q_INVOKABLE void probeMedia(const QString &path);
     Q_INVOKABLE void loadWaveform(const QString &path);
     Q_INVOKABLE void cancelWaveform();
     Q_INVOKABLE void renderBlurPreview(const QString &source,
@@ -243,6 +264,7 @@ signals:
     void errorChanged();
     void trimStateChanged();
     void waveformReady(const QString &path, const QVariantList &peaks);
+    void mediaInfoReady(const QString &path, const QVariantMap &info);
     void blurPreviewReady(const QString &blurredPath, const QString &splitPath);
     void blurPreviewFailed(const QString &message);
     void micMonitorChanged();
@@ -294,7 +316,12 @@ private:
     void readWaveformSamples();
     void finishWaveform(int exitCode, QProcess::ExitStatus status);
     void finishBlurPreview(int exitCode, QProcess::ExitStatus status);
-    QString trimOutputPath(const QString &source, bool motionBlur) const;
+    void startTrimPass();
+    ExportPresets::MediaInfo mediaInfo(const QString &path);
+    QString trimOutputPath(const QString &source,
+                           const QString &format,
+                           bool motionBlur,
+                           int sizeLimitMegabytes) const;
     QStringList videoEncoderOptions(QString *encoder) const;
     QString socketPath() const;
     void syncKeystrokes();
@@ -332,6 +359,19 @@ private:
     QString m_trimTemporaryFile;
     qint64 m_trimDurationMilliseconds = 0;
     QByteArray m_trimProgressBuffer;
+    QString m_trimFfmpeg;
+    QList<QStringList> m_trimPasses;
+    int m_trimPassIndex = 0;
+    std::unique_ptr<QTemporaryDir> m_trimPassDirectory;
+    QString m_trimOutputStem;
+    struct CachedMediaInfo
+    {
+        qint64 size = 0;
+        QDateTime modified;
+        ExportPresets::MediaInfo info;
+    };
+    QHash<QString, CachedMediaInfo> m_mediaInfoCache;
+    QProcess *m_mediaProbeProcess = nullptr;
     QVariantList m_monitors;
     QVariantList m_outputDevices;
     QVariantList m_inputDevices;

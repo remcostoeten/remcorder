@@ -1,6 +1,7 @@
 #include "RecorderBackend.h"
 
 #include "Branding.h"
+#include "ExportPresets.h"
 #include "RecordingFiles.h"
 
 #include <QAction>
@@ -73,6 +74,45 @@ QString blendFilter(const QString &strength, double frameRate)
 QString motionBlurFilter(const QString &strength, double frameRate)
 {
     return frameRateFilter(frameRate) + QLatin1Char(',') + blendFilter(strength, frameRate);
+}
+
+QStringList mediaInfoArguments(const QString &path)
+{
+    return {
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-show_entries"), QStringLiteral("stream=codec_type,width,height"),
+        QStringLiteral("-of"), QStringLiteral("json"),
+        path,
+    };
+}
+
+QVariantMap mediaInfoMap(const ExportPresets::MediaInfo &info)
+{
+    return QVariantMap{
+        {QStringLiteral("width"), info.width},
+        {QStringLiteral("height"), info.height},
+        {QStringLiteral("audioStreams"), info.audioStreams},
+    };
+}
+
+ExportPresets::MediaInfo mediaInfoFromMap(const QVariantMap &map)
+{
+    ExportPresets::MediaInfo info;
+    info.width = map.value(QStringLiteral("width"), 0).toInt();
+    info.height = map.value(QStringLiteral("height"), 0).toInt();
+    info.audioStreams = map.value(QStringLiteral("audioStreams"), -1).toInt();
+    return info;
+}
+
+QString freeOutputPath(const QDir &directory, const QString &stem, const QString &suffix)
+{
+    QString candidate = directory.filePath(QStringLiteral("%1.%2").arg(stem, suffix));
+    int index = 2;
+    while (QFileInfo::exists(candidate)) {
+        candidate = directory.filePath(
+            QStringLiteral("%1-%2.%3").arg(stem).arg(index++).arg(suffix));
+    }
+    return candidate;
 }
 
 double probeFrameRate(const QString &path)
@@ -1127,8 +1167,16 @@ void RecorderBackend::exportTrim(const QString &source,
                                  double endSeconds,
                                  bool motionBlur,
                                  const QString &motionBlurStrength,
-                                 double volume)
+                                 double volume,
+                                 const QString &format,
+                                 int gifWidth,
+                                 int gifFps,
+                                 int sizeLimitMegabytes)
 {
+    if (!ExportPresets::isKnownFormat(format)) {
+        setError(QStringLiteral("Unsupported export format: %1").arg(format));
+        return;
+    }
     if (m_recording || m_processingTrim) {
         setError(QStringLiteral("Wait for the current recording or post-processing task to finish."));
         return;
@@ -1148,73 +1196,229 @@ void RecorderBackend::exportTrim(const QString &source,
         return;
     }
 
-    m_trimOutputFile = trimOutputPath(source, motionBlur);
+    const double selectedDuration = endSeconds - startSeconds;
+    const double gain = qBound(0.0, volume, 1.0);
+    const bool keepAudio = gain > 0.001;
+    const int audioKbps = format == ExportPresets::kSizeLimit
+        ? ExportPresets::sizeLimitAudioKbps(keepAudio, mediaInfo(source).audioStreams)
+        : 0;
+    const int videoKbps = format == ExportPresets::kSizeLimit
+        ? ExportPresets::sizeLimitVideoKbps(selectedDuration, sizeLimitMegabytes, audioKbps)
+        : 0;
+    if (format == ExportPresets::kSizeLimit && videoKbps <= 0) {
+        setError(QStringLiteral("This range is too long to fit under %1 MB. "
+                                "Choose a shorter range or a larger limit.")
+                     .arg(sizeLimitMegabytes));
+        return;
+    }
+
+    std::unique_ptr<QTemporaryDir> passDirectory;
+    if (format == ExportPresets::kSizeLimit) {
+        passDirectory = std::make_unique<QTemporaryDir>();
+        if (!passDirectory->isValid()) {
+            setError(QStringLiteral("Could not create a temporary folder for the two-pass encode."));
+            return;
+        }
+    }
+
+    m_trimOutputFile = trimOutputPath(source, format, motionBlur, sizeLimitMegabytes);
+    m_trimOutputStem = ExportPresets::outputStem(
+        QFileInfo(source).completeBaseName(), format, motionBlur, sizeLimitMegabytes);
     const QFileInfo outputInfo(m_trimOutputFile);
     QDir().mkpath(outputInfo.absolutePath());
     m_trimTemporaryFile = outputInfo.dir().filePath(
-        QStringLiteral(".%1.partial.mp4").arg(outputInfo.completeBaseName()));
+        QStringLiteral(".%1.partial.%2")
+            .arg(outputInfo.completeBaseName(), ExportPresets::outputSuffix(format)));
     QFile::remove(m_trimTemporaryFile);
 
-    QString encoder;
-    const QStringList encoderOptions = videoEncoderOptions(&encoder);
-    const double selectedDuration = endSeconds - startSeconds;
-    QStringList arguments{
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-loglevel"), QStringLiteral("error"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-y"),
-        QStringLiteral("-ss"), QString::number(startSeconds, 'f', 3),
-        QStringLiteral("-i"), source,
-        QStringLiteral("-t"), QString::number(selectedDuration, 'f', 3),
-    };
-    const double gain = qBound(0.0, volume, 1.0);
-    const bool keepAudio = gain > 0.001;
-    if (motionBlur)
-        arguments.append({QStringLiteral("-vf"),
-                          motionBlurFilter(motionBlurStrength, probeFrameRate(source))});
-    arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
-    if (keepAudio)
-        arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
-    arguments.append({QStringLiteral("-c:v"), encoder});
-    arguments.append(encoderOptions);
-    if (!keepAudio) {
-        arguments.append(QStringLiteral("-an"));
+    const ExportPresets::ExportRange range{source, startSeconds, selectedDuration};
+    const QString prefilter = motionBlur
+        ? motionBlurFilter(motionBlurStrength, probeFrameRate(source))
+        : QString();
+    m_trimPasses.clear();
+    if (format == ExportPresets::kGif) {
+        m_trimPasses.append(ExportPresets::gifArguments({
+            range,
+            prefilter,
+            qMax(0, gifWidth),
+            gifFps,
+            m_trimTemporaryFile,
+        }));
+    } else if (format == ExportPresets::kSizeLimit) {
+        const ExportPresets::SizeLimitPlan plan{
+            range,
+            prefilter,
+            videoKbps,
+            audioKbps > 0 ? ExportPresets::kSizeLimitAudioKbps : 0,
+            gain,
+            passDirectory->filePath(QStringLiteral("pass")),
+            m_trimTemporaryFile,
+        };
+        m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 1));
+        m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 2));
     } else {
-        if (gain < 0.999)
-            arguments.append({QStringLiteral("-af"),
-                              QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
+        QString encoder;
+        const QStringList encoderOptions = videoEncoderOptions(&encoder);
+        QStringList arguments{
+            QStringLiteral("-hide_banner"),
+            QStringLiteral("-loglevel"), QStringLiteral("error"),
+            QStringLiteral("-nostdin"),
+            QStringLiteral("-y"),
+            QStringLiteral("-ss"), QString::number(startSeconds, 'f', 3),
+            QStringLiteral("-i"), source,
+            QStringLiteral("-t"), QString::number(selectedDuration, 'f', 3),
+        };
+        if (motionBlur)
+            arguments.append({QStringLiteral("-vf"), prefilter});
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
+        if (keepAudio)
+            arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
+        arguments.append({QStringLiteral("-c:v"), encoder});
+        arguments.append(encoderOptions);
+        if (!keepAudio) {
+            arguments.append(QStringLiteral("-an"));
+        } else {
+            if (gain < 0.999)
+                arguments.append({QStringLiteral("-af"),
+                                  QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
+            arguments.append({
+                QStringLiteral("-c:a"), QStringLiteral("aac"),
+                QStringLiteral("-b:a"), QStringLiteral("192k"),
+            });
+        }
         arguments.append({
-            QStringLiteral("-c:a"), QStringLiteral("aac"),
-            QStringLiteral("-b:a"), QStringLiteral("192k"),
+            QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+            QStringLiteral("-progress"), QStringLiteral("pipe:1"),
+            QStringLiteral("-nostats"),
+            m_trimTemporaryFile,
         });
+        m_trimPasses.append(arguments);
     }
-    arguments.append({
-        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
-        QStringLiteral("-progress"), QStringLiteral("pipe:1"),
-        QStringLiteral("-nostats"),
-        m_trimTemporaryFile,
-    });
 
+    m_trimFfmpeg = ffmpeg;
+    m_trimPassIndex = 0;
+    m_trimPassDirectory = std::move(passDirectory);
     m_trimDurationMilliseconds = qMax<qint64>(
         250, static_cast<qint64>(selectedDuration * 1000.0));
     m_trimProgress = 0;
-    m_trimProgressBuffer.clear();
     m_processingTrim = true;
+    startTrimPass();
+    emit trimStateChanged();
+    updateTray();
+}
+
+void RecorderBackend::startTrimPass()
+{
+    m_trimProgressBuffer.clear();
     m_trimProcess = new QProcess(this);
     m_trimProcess->setProcessChannelMode(QProcess::SeparateChannels);
     connect(m_trimProcess, &QProcess::readyReadStandardOutput,
             this, &RecorderBackend::updateTrimProgress);
     connect(m_trimProcess, &QProcess::finished,
             this, &RecorderBackend::finishTrim);
-    m_trimProcess->start(ffmpeg, arguments);
+    m_trimProcess->start(m_trimFfmpeg, m_trimPasses.at(m_trimPassIndex));
     if (!m_trimProcess->waitForStarted(1500)) {
         setError(QStringLiteral("Trim export could not start. The source recording is unchanged."));
         m_trimProcess->deleteLater();
         m_trimProcess = nullptr;
+        m_trimPasses.clear();
+        m_trimPassDirectory.reset();
+        QFile::remove(m_trimTemporaryFile);
         m_processingTrim = false;
     }
-    emit trimStateChanged();
-    updateTray();
+}
+
+QVariantMap RecorderBackend::exportEstimate(const QString &source,
+                                            double sourceSeconds,
+                                            double startSeconds,
+                                            double endSeconds,
+                                            const QString &format,
+                                            int gifWidth,
+                                            int gifFps,
+                                            int sizeLimitMegabytes,
+                                            bool keepAudio,
+                                            const QVariantMap &media) const
+{
+    const double selected = qMax(0.0, endSeconds - startSeconds);
+    const QFileInfo info(source);
+    const qint64 plainBytes = ExportPresets::videoEstimateBytes(
+        info.exists() ? info.size() : 0, sourceSeconds, selected);
+    qint64 bytes = plainBytes;
+    bool fits = true;
+    const ExportPresets::MediaInfo probed = mediaInfoFromMap(media);
+    if (format == ExportPresets::kGif) {
+        bytes = ExportPresets::gifEstimateBytes(probed.width, probed.height, gifWidth, gifFps, selected);
+    } else if (format == ExportPresets::kSizeLimit) {
+        const int audioKbps = ExportPresets::sizeLimitAudioKbps(keepAudio, probed.audioStreams);
+        const int videoKbps = ExportPresets::sizeLimitVideoKbps(selected, sizeLimitMegabytes, audioKbps);
+        fits = videoKbps > 0;
+        bytes = ExportPresets::bitrateEstimateBytes(selected, videoKbps + audioKbps);
+    }
+    return QVariantMap{
+        {QStringLiteral("bytes"), bytes},
+        {QStringLiteral("label"), bytes > 0 ? formatBytes(bytes) : QString()},
+        {QStringLiteral("fits"), fits},
+    };
+}
+
+void RecorderBackend::probeMedia(const QString &path)
+{
+    if (m_mediaProbeProcess) {
+        m_mediaProbeProcess->disconnect(this);
+        m_mediaProbeProcess->kill();
+        m_mediaProbeProcess->deleteLater();
+        m_mediaProbeProcess = nullptr;
+    }
+    const QFileInfo info(path);
+    if (m_mediaInfoCache.contains(path)) {
+        const CachedMediaInfo &cached = m_mediaInfoCache[path];
+        if (cached.size == info.size() && cached.modified == info.lastModified()) {
+            emit mediaInfoReady(path, mediaInfoMap(cached.info));
+            return;
+        }
+    }
+    const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (ffprobe.isEmpty() || !info.exists()) {
+        emit mediaInfoReady(path, mediaInfoMap({}));
+        return;
+    }
+
+    auto *probe = new QProcess(this);
+    m_mediaProbeProcess = probe;
+    const qint64 size = info.size();
+    const QDateTime modified = info.lastModified();
+    connect(probe, &QProcess::finished, this,
+            [this, probe, path, size, modified](int exitCode, QProcess::ExitStatus status) {
+        if (m_mediaProbeProcess == probe)
+            m_mediaProbeProcess = nullptr;
+        probe->deleteLater();
+        const ExportPresets::MediaInfo parsed = status == QProcess::NormalExit && exitCode == 0
+            ? ExportPresets::parseMediaInfo(probe->readAllStandardOutput())
+            : ExportPresets::MediaInfo{};
+        m_mediaInfoCache.insert(path, {size, modified, parsed});
+        emit mediaInfoReady(path, mediaInfoMap(parsed));
+    });
+    probe->start(ffprobe, mediaInfoArguments(path));
+}
+
+ExportPresets::MediaInfo RecorderBackend::mediaInfo(const QString &path)
+{
+    const QFileInfo info(path);
+    if (m_mediaInfoCache.contains(path)) {
+        const CachedMediaInfo &cached = m_mediaInfoCache[path];
+        if (cached.size == info.size() && cached.modified == info.lastModified())
+            return cached.info;
+    }
+    const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (ffprobe.isEmpty())
+        return {};
+    QProcess probe;
+    probe.start(ffprobe, mediaInfoArguments(path));
+    if (!probe.waitForFinished(3000) || probe.exitCode() != 0)
+        return {};
+    const ExportPresets::MediaInfo parsed = ExportPresets::parseMediaInfo(probe.readAllStandardOutput());
+    m_mediaInfoCache.insert(path, {info.size(), info.lastModified(), parsed});
+    return parsed;
 }
 
 void RecorderBackend::loadWaveform(const QString &path)
@@ -1977,8 +2181,10 @@ void RecorderBackend::updateTrimProgress()
         const qint64 microseconds = line.mid(sizeof("out_time_us=") - 1).toLongLong(&ok);
         if (!ok)
             continue;
-        const int progress = qBound(
-            0, static_cast<int>(microseconds / (m_trimDurationMilliseconds * 10)), 99);
+        const int passProgress = qBound(
+            0, static_cast<int>(microseconds / (m_trimDurationMilliseconds * 10)), 100);
+        const int passes = qMax<int>(1, m_trimPasses.size());
+        const int progress = qMin(99, (m_trimPassIndex * 100 + passProgress) / passes);
         if (progress != m_trimProgress) {
             m_trimProgress = progress;
             emit trimStateChanged();
@@ -1993,9 +2199,26 @@ void RecorderBackend::finishTrim(int exitCode, QProcess::ExitStatus status)
         return;
 
     const QString processError = QString::fromUtf8(m_trimProcess->readAllStandardError()).trimmed();
-    const bool encoded = status == QProcess::NormalExit && exitCode == 0
-        && QFileInfo(m_trimTemporaryFile).size() > 0;
-    const bool saved = encoded && QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    const bool passSucceeded = status == QProcess::NormalExit && exitCode == 0;
+    m_trimProcess->deleteLater();
+    m_trimProcess = nullptr;
+
+    if (passSucceeded && m_trimPassIndex + 1 < m_trimPasses.size()) {
+        ++m_trimPassIndex;
+        startTrimPass();
+        emit trimStateChanged();
+        updateTray();
+        return;
+    }
+
+    const bool encoded = passSucceeded && QFileInfo(m_trimTemporaryFile).size() > 0;
+    bool saved = encoded && QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    for (int attempt = 0; encoded && !saved && attempt < 5
+         && QFileInfo::exists(m_trimOutputFile); ++attempt) {
+        const QFileInfo taken(m_trimOutputFile);
+        m_trimOutputFile = freeOutputPath(taken.dir(), m_trimOutputStem, taken.suffix());
+        saved = QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    }
 
     if (saved) {
         m_lastTrimmedOutputFile = m_trimOutputFile;
@@ -2013,28 +2236,27 @@ void RecorderBackend::finishTrim(int exitCode, QProcess::ExitStatus status)
         setError(QStringLiteral("The source is unchanged. Trim export failed: %1").arg(detail));
     }
 
-    m_trimProcess->deleteLater();
-    m_trimProcess = nullptr;
+    m_trimPasses.clear();
+    m_trimPassIndex = 0;
+    m_trimPassDirectory.reset();
     m_processingTrim = false;
     emit trimStateChanged();
     updateTray();
 }
 
-QString RecorderBackend::trimOutputPath(const QString &source, bool motionBlur) const
+QString RecorderBackend::trimOutputPath(const QString &source,
+                                        const QString &format,
+                                        bool motionBlur,
+                                        int sizeLimitMegabytes) const
 {
     const QFileInfo sourceInfo(source);
     const QDir directory = QFileInfo(sourceInfo.absolutePath()).isWritable()
         ? sourceInfo.dir()
         : QDir(m_outputDirectory);
-    const QString stem = sourceInfo.completeBaseName()
-        + (motionBlur ? QStringLiteral("-trim-blur") : QStringLiteral("-trim"));
-    QString candidate = directory.filePath(stem + QStringLiteral(".mp4"));
-    int suffix = 2;
-    while (QFileInfo::exists(candidate)) {
-        candidate = directory.filePath(
-            QStringLiteral("%1-%2.mp4").arg(stem).arg(suffix++));
-    }
-    return candidate;
+    return freeOutputPath(directory,
+                          ExportPresets::outputStem(sourceInfo.completeBaseName(), format,
+                                                    motionBlur, sizeLimitMegabytes),
+                          ExportPresets::outputSuffix(format));
 }
 
 QStringList RecorderBackend::videoEncoderOptions(QString *encoder) const

@@ -33,6 +33,8 @@ qt_add_executable(remcorder
     app/Branding.h
     app/DaemonClient.cpp
     app/DaemonClient.h
+    app/ExportPresets.cpp
+    app/ExportPresets.h
     app/GlobalShortcuts.cpp
     app/GlobalShortcuts.h
     app/RecorderBackend.cpp
@@ -186,6 +188,14 @@ if(REMCORDER_BUILD_TESTS)
     target_include_directories(daemonclient-tests PRIVATE app)
     target_link_libraries(daemonclient-tests PRIVATE Qt6::Test Qt6::Network)
     add_test(NAME daemonclient COMMAND daemonclient-tests)
+
+    qt_add_executable(exportpresets-tests
+        tests/exportpresets.cpp
+        app/ExportPresets.cpp app/ExportPresets.h
+    )
+    target_include_directories(exportpresets-tests PRIVATE app)
+    target_link_libraries(exportpresets-tests PRIVATE Qt6::Test Qt6::Core)
+    add_test(NAME exportpresets COMMAND exportpresets-tests)
 
     qt_add_executable(globalshortcuts-tests
         tests/globalshortcuts.cpp
