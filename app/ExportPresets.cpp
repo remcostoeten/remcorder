@@ -3,8 +3,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QVariantMap>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <cmath>
 
 namespace ExportPresets {
@@ -34,6 +36,209 @@ QStringList progressArguments()
     };
 }
 
+QString seconds(double value)
+{
+    return QString::number(value, 'f', 3);
+}
+
+int graphAudioStreams(int audioStreams)
+{
+    return audioStreams < 0 ? 1 : audioStreams;
+}
+
+QStringList segmentGraphArguments(const ExportRange &range, const QString &videoFilter,
+                                  int audioStreams, double volume)
+{
+    QStringList arguments{
+        QStringLiteral("-filter_complex"),
+        segmentFilter(range, videoFilter, audioStreams, volume),
+        QStringLiteral("-map"), QStringLiteral("[vout]"),
+    };
+    for (int stream = 0; stream < audioStreams; ++stream)
+        arguments.append({QStringLiteral("-map"), QStringLiteral("[aout%1]").arg(stream)});
+    return arguments;
+}
+
+}
+
+QList<Segment> segmentsFromVariant(const QVariantList &list)
+{
+    QList<Segment> segments;
+    for (const QVariant &value : list) {
+        const QVariantMap map = value.toMap();
+        Segment segment;
+        segment.startSeconds = map.value(QStringLiteral("start")).toDouble();
+        segment.endSeconds = map.value(QStringLiteral("end")).toDouble();
+        segment.speed = qBound(1.0, map.value(QStringLiteral("speed"), 1.0).toDouble(),
+                               kMaximumSegmentSpeed);
+        segment.removed = map.value(QStringLiteral("removed")).toBool();
+        if (segment.endSeconds > segment.startSeconds)
+            segments.append(segment);
+    }
+    return segments;
+}
+
+QList<Segment> keptSegments(const QList<Segment> &timeline, double startSeconds, double endSeconds)
+{
+    if (timeline.isEmpty()) {
+        if (endSeconds - startSeconds < kMinimumSegmentSeconds)
+            return {};
+        return {{startSeconds, endSeconds, 1.0, false}};
+    }
+    QList<Segment> ordered = timeline;
+    std::sort(ordered.begin(), ordered.end(), [](const Segment &left, const Segment &right) {
+        return left.startSeconds < right.startSeconds;
+    });
+    QList<Segment> kept;
+    for (const Segment &segment : ordered) {
+        if (segment.removed)
+            continue;
+        const double start = qMax(segment.startSeconds, startSeconds);
+        const double end = qMin(segment.endSeconds, endSeconds);
+        if (end - start < kMinimumSegmentSeconds)
+            continue;
+        const double speed = qBound(1.0, segment.speed, kMaximumSegmentSpeed);
+        if (!kept.isEmpty() && std::abs(kept.last().endSeconds - start) < 0.001
+            && kept.last().speed == speed) {
+            kept.last().endSeconds = end;
+            continue;
+        }
+        kept.append({start, end, speed, false});
+    }
+    return kept;
+}
+
+bool isPlainSelection(const QList<Segment> &kept)
+{
+    return kept.size() == 1 && kept.first().speed == 1.0;
+}
+
+double outputSeconds(const QList<Segment> &kept)
+{
+    double total = 0.0;
+    for (const Segment &segment : kept)
+        total += (segment.endSeconds - segment.startSeconds) / qMax(1.0, segment.speed);
+    return total;
+}
+
+ExportRange exportRange(const QString &source, const QList<Segment> &kept, double frameRate)
+{
+    ExportRange range;
+    range.source = source;
+    if (kept.isEmpty())
+        return range;
+    range.startSeconds = kept.first().startSeconds;
+    range.durationSeconds = kept.last().endSeconds - range.startSeconds;
+    if (!isPlainSelection(kept))
+        range.segments = kept;
+    range.frameRate = frameRate;
+    return range;
+}
+
+QString atempoChain(double speed)
+{
+    QStringList chain;
+    double remaining = speed;
+    while (remaining > 2.0 + 1e-9) {
+        chain.append(QStringLiteral("atempo=2"));
+        remaining /= 2.0;
+    }
+    if (remaining > 1.0 + 1e-9)
+        chain.append(QStringLiteral("atempo=%1").arg(QString::number(remaining, 'g', 6)));
+    return chain.join(QLatin1Char(','));
+}
+
+QString segmentFilter(const ExportRange &range, const QString &videoFilter, int audioStreams, double volume)
+{
+    const QList<Segment> &segments = range.segments;
+    const int count = static_cast<int>(segments.size());
+    const int streams = qMax(0, audioStreams);
+    const double gain = qBound(0.0, volume, 1.0);
+    QStringList parts;
+
+    QString videoSplit = QStringLiteral("[0:v:0]split=%1").arg(count);
+    for (int index = 0; index < count; ++index)
+        videoSplit += QStringLiteral("[vs%1]").arg(index);
+    parts.append(videoSplit);
+    for (int stream = 0; stream < streams; ++stream) {
+        QString audioSplit = QStringLiteral("[0:a:%1]asplit=%2").arg(stream).arg(count);
+        for (int index = 0; index < count; ++index)
+            audioSplit += QStringLiteral("[as%1_%2]").arg(stream).arg(index);
+        parts.append(audioSplit);
+    }
+
+    QString concatInputs;
+    for (int index = 0; index < count; ++index) {
+        const Segment &segment = segments.at(index);
+        const QString from = seconds(segment.startSeconds - range.startSeconds);
+        const QString to = seconds(segment.endSeconds - range.startSeconds);
+        const bool fast = segment.speed > 1.0;
+        QString video = QStringLiteral("[vs%1]trim=start=%2:end=%3,").arg(index).arg(from, to);
+        video += fast
+            ? QStringLiteral("setpts=(PTS-STARTPTS)/%1").arg(QString::number(segment.speed, 'g', 6))
+            : QStringLiteral("setpts=PTS-STARTPTS");
+        if (fast && range.frameRate > 0.0)
+            video += QStringLiteral(",fps=%1").arg(range.frameRate, 0, 'f', 3);
+        parts.append(video + QStringLiteral("[v%1]").arg(index));
+        concatInputs += QStringLiteral("[v%1]").arg(index);
+
+        for (int stream = 0; stream < streams; ++stream) {
+            QString audio = QStringLiteral("[as%1_%2]atrim=start=%3:end=%4,asetpts=PTS-STARTPTS")
+                                .arg(stream).arg(index).arg(from, to);
+            if (fast)
+                audio += QLatin1Char(',') + atempoChain(segment.speed);
+            if (gain < 0.999)
+                audio += QStringLiteral(",volume=%1").arg(gain, 0, 'f', 3);
+            parts.append(audio + QStringLiteral("[a%1_%2]").arg(index).arg(stream));
+            concatInputs += QStringLiteral("[a%1_%2]").arg(index).arg(stream);
+        }
+    }
+
+    QString concat = concatInputs
+        + QStringLiteral("concat=n=%1:v=1:a=%2").arg(count).arg(streams)
+        + (videoFilter.isEmpty() ? QStringLiteral("[vout]") : QStringLiteral("[vcat]"));
+    for (int stream = 0; stream < streams; ++stream)
+        concat += QStringLiteral("[aout%1]").arg(stream);
+    parts.append(concat);
+    if (!videoFilter.isEmpty())
+        parts.append(QStringLiteral("[vcat]") + videoFilter + QStringLiteral("[vout]"));
+    return parts.join(QLatin1Char(';'));
+}
+
+QStringList videoArguments(const VideoPlan &plan)
+{
+    QStringList arguments = rangeArguments(plan.range);
+    const double gain = qBound(0.0, plan.volume, 1.0);
+    const bool segmented = !plan.range.segments.isEmpty();
+    const int streams = graphAudioStreams(plan.audioStreams);
+    const bool keepAudio = gain > 0.001 && (!segmented || streams > 0);
+    if (segmented) {
+        arguments.append(segmentGraphArguments(plan.range, plan.prefilter,
+                                               keepAudio ? streams : 0, gain));
+    } else {
+        if (!plan.prefilter.isEmpty())
+            arguments.append({QStringLiteral("-vf"), plan.prefilter});
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
+        if (keepAudio)
+            arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
+    }
+    arguments.append({QStringLiteral("-c:v"), plan.encoder});
+    arguments.append(plan.encoderOptions);
+    if (!keepAudio) {
+        arguments.append(QStringLiteral("-an"));
+    } else {
+        if (!segmented && gain < 0.999)
+            arguments.append({QStringLiteral("-af"),
+                              QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
+        arguments.append({
+            QStringLiteral("-c:a"), QStringLiteral("aac"),
+            QStringLiteral("-b:a"), QStringLiteral("192k"),
+        });
+    }
+    arguments.append({QStringLiteral("-movflags"), QStringLiteral("+faststart")});
+    arguments.append(progressArguments());
+    arguments.append(plan.output);
+    return arguments;
 }
 
 bool isKnownFormat(const QString &format)
@@ -153,9 +358,12 @@ QString gifFilter(const QString &prefilter, int width, int fps)
 QStringList gifArguments(const GifPlan &plan)
 {
     QStringList arguments = rangeArguments(plan.range);
+    const QString filter = gifFilter(plan.prefilter, plan.width, plan.fps);
+    if (plan.range.segments.isEmpty())
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0"), QStringLiteral("-vf"), filter});
+    else
+        arguments.append(segmentGraphArguments(plan.range, filter, 0, 1.0));
     arguments.append({
-        QStringLiteral("-map"), QStringLiteral("0:v:0"),
-        QStringLiteral("-vf"), gifFilter(plan.prefilter, plan.width, plan.fps),
         QStringLiteral("-an"),
         QStringLiteral("-loop"), QStringLiteral("0"),
     });
@@ -171,11 +379,18 @@ QStringList sizeLimitPassArguments(const SizeLimitPlan &plan, int pass)
     if (!plan.prefilter.isEmpty())
         filters.append(plan.prefilter);
     filters.append(QStringLiteral("crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0"));
-    arguments.append({QStringLiteral("-vf"), filters.join(QLatin1Char(','))});
-    arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
-    const bool keepAudio = pass == 2 && plan.audioKbps > 0;
-    if (keepAudio)
-        arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
+    const bool segmented = !plan.range.segments.isEmpty();
+    const int streams = graphAudioStreams(plan.audioStreams);
+    const bool keepAudio = pass == 2 && plan.audioKbps > 0 && (!segmented || streams > 0);
+    if (segmented) {
+        arguments.append(segmentGraphArguments(plan.range, filters.join(QLatin1Char(',')),
+                                               keepAudio ? streams : 0, plan.volume));
+    } else {
+        arguments.append({QStringLiteral("-vf"), filters.join(QLatin1Char(','))});
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
+        if (keepAudio)
+            arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
+    }
     arguments.append({
         QStringLiteral("-c:v"), QStringLiteral("libx264"),
         QStringLiteral("-preset"), QStringLiteral("medium"),
@@ -194,7 +409,7 @@ QStringList sizeLimitPassArguments(const SizeLimitPlan &plan, int pass)
         arguments.append(QStringLiteral("-an"));
     } else {
         const double gain = qBound(0.0, plan.volume, 1.0);
-        if (gain < 0.999)
+        if (!segmented && gain < 0.999)
             arguments.append({QStringLiteral("-af"),
                               QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
         arguments.append({

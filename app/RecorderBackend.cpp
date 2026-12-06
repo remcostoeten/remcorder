@@ -1228,6 +1228,7 @@ QUrl RecorderBackend::fileUrl(const QString &path) const
 void RecorderBackend::exportTrim(const QString &source,
                                  double startSeconds,
                                  double endSeconds,
+                                 const QVariantList &segments,
                                  bool motionBlur,
                                  const QString &motionBlurStrength,
                                  double volume,
@@ -1248,7 +1249,10 @@ void RecorderBackend::exportTrim(const QString &source,
         setError(QStringLiteral("The selected recording is no longer available."));
         return;
     }
-    if (startSeconds < 0.0 || endSeconds - startSeconds < 0.25) {
+    const QList<ExportPresets::Segment> kept = ExportPresets::keptSegments(
+        ExportPresets::segmentsFromVariant(segments), qMax(0.0, startSeconds), endSeconds);
+    const double selectedDuration = ExportPresets::outputSeconds(kept);
+    if (startSeconds < 0.0 || selectedDuration < 0.25) {
         setError(QStringLiteral("Choose at least a quarter-second range to export."));
         return;
     }
@@ -1259,11 +1263,14 @@ void RecorderBackend::exportTrim(const QString &source,
         return;
     }
 
-    const double selectedDuration = endSeconds - startSeconds;
     const double gain = qBound(0.0, volume, 1.0);
     const bool keepAudio = gain > 0.001;
+    const bool segmented = !ExportPresets::isPlainSelection(kept);
+    const int audioStreams = format != ExportPresets::kGif && (segmented || format == ExportPresets::kSizeLimit)
+        ? mediaInfo(source).audioStreams
+        : -1;
     const int audioKbps = format == ExportPresets::kSizeLimit
-        ? ExportPresets::sizeLimitAudioKbps(keepAudio, mediaInfo(source).audioStreams)
+        ? ExportPresets::sizeLimitAudioKbps(keepAudio, audioStreams)
         : 0;
     const int videoKbps = format == ExportPresets::kSizeLimit
         ? ExportPresets::sizeLimitVideoKbps(selectedDuration, sizeLimitMegabytes, audioKbps)
@@ -1294,9 +1301,10 @@ void RecorderBackend::exportTrim(const QString &source,
             .arg(outputInfo.completeBaseName(), ExportPresets::outputSuffix(format)));
     QFile::remove(m_trimTemporaryFile);
 
-    const ExportPresets::ExportRange range{source, startSeconds, selectedDuration};
+    const double frameRate = motionBlur || segmented ? probeFrameRate(source) : 0.0;
+    const ExportPresets::ExportRange range = ExportPresets::exportRange(source, kept, frameRate);
     const QString prefilter = motionBlur
-        ? motionBlurFilter(motionBlurStrength, probeFrameRate(source))
+        ? motionBlurFilter(motionBlurStrength, frameRate)
         : QString();
     m_trimPasses.clear();
     if (format == ExportPresets::kGif) {
@@ -1316,46 +1324,22 @@ void RecorderBackend::exportTrim(const QString &source,
             gain,
             passDirectory->filePath(QStringLiteral("pass")),
             m_trimTemporaryFile,
+            audioStreams,
         };
         m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 1));
         m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 2));
     } else {
         QString encoder;
         const QStringList encoderOptions = videoEncoderOptions(&encoder);
-        QStringList arguments{
-            QStringLiteral("-hide_banner"),
-            QStringLiteral("-loglevel"), QStringLiteral("error"),
-            QStringLiteral("-nostdin"),
-            QStringLiteral("-y"),
-            QStringLiteral("-ss"), QString::number(startSeconds, 'f', 3),
-            QStringLiteral("-i"), source,
-            QStringLiteral("-t"), QString::number(selectedDuration, 'f', 3),
-        };
-        if (motionBlur)
-            arguments.append({QStringLiteral("-vf"), prefilter});
-        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
-        if (keepAudio)
-            arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
-        arguments.append({QStringLiteral("-c:v"), encoder});
-        arguments.append(encoderOptions);
-        if (!keepAudio) {
-            arguments.append(QStringLiteral("-an"));
-        } else {
-            if (gain < 0.999)
-                arguments.append({QStringLiteral("-af"),
-                                  QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
-            arguments.append({
-                QStringLiteral("-c:a"), QStringLiteral("aac"),
-                QStringLiteral("-b:a"), QStringLiteral("192k"),
-            });
-        }
-        arguments.append({
-            QStringLiteral("-movflags"), QStringLiteral("+faststart"),
-            QStringLiteral("-progress"), QStringLiteral("pipe:1"),
-            QStringLiteral("-nostats"),
+        m_trimPasses.append(ExportPresets::videoArguments({
+            range,
+            prefilter,
+            encoder,
+            encoderOptions,
+            gain,
+            audioStreams,
             m_trimTemporaryFile,
-        });
-        m_trimPasses.append(arguments);
+        }));
     }
 
     m_trimFfmpeg = ffmpeg;
@@ -1395,6 +1379,7 @@ QVariantMap RecorderBackend::exportEstimate(const QString &source,
                                             double sourceSeconds,
                                             double startSeconds,
                                             double endSeconds,
+                                            const QVariantList &segments,
                                             const QString &format,
                                             int gifWidth,
                                             int gifFps,
@@ -1402,7 +1387,8 @@ QVariantMap RecorderBackend::exportEstimate(const QString &source,
                                             bool keepAudio,
                                             const QVariantMap &media) const
 {
-    const double selected = qMax(0.0, endSeconds - startSeconds);
+    const double selected = ExportPresets::outputSeconds(ExportPresets::keptSegments(
+        ExportPresets::segmentsFromVariant(segments), qMax(0.0, startSeconds), endSeconds));
     const QFileInfo info(source);
     const qint64 plainBytes = ExportPresets::videoEstimateBytes(
         info.exists() ? info.size() : 0, sourceSeconds, selected);
@@ -1421,6 +1407,7 @@ QVariantMap RecorderBackend::exportEstimate(const QString &source,
         {QStringLiteral("bytes"), bytes},
         {QStringLiteral("label"), bytes > 0 ? formatBytes(bytes) : QString()},
         {QStringLiteral("fits"), fits},
+        {QStringLiteral("seconds"), selected},
     };
 }
 

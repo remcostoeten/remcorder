@@ -197,6 +197,14 @@ if(REMCORDER_BUILD_TESTS)
     target_link_libraries(exportpresets-tests PRIVATE Qt6::Test Qt6::Core)
     add_test(NAME exportpresets COMMAND exportpresets-tests)
 
+    qt_add_executable(segmentexports-tests
+        tests/segmentexports.cpp
+        app/ExportPresets.cpp app/ExportPresets.h
+    )
+    target_include_directories(segmentexports-tests PRIVATE app)
+    target_link_libraries(segmentexports-tests PRIVATE Qt6::Test Qt6::Core)
+    add_test(NAME segmentexports COMMAND segmentexports-tests)
+
     qt_add_executable(globalshortcuts-tests
         tests/globalshortcuts.cpp
         app/GlobalShortcuts.cpp app/GlobalShortcuts.h
