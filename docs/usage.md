@@ -156,6 +156,25 @@ choice rather than a persistent setting, so nothing is processed unless you ask
 for it. The result is named
 `recording-trim.mp4`, or `recording-trim-blur.mp4` when blur is on.
 
+The **Export as** card picks the output format. The estimated size of the
+result shows next to the title and updates as you move the range.
+
+- **Video** is the normal export described above.
+- **GIF** builds a palette from the selected range and applies it in one pass.
+  Choose a width of 480 px, 720 px, or the original width (never upscaled) and
+  10, 15, or 24 fps. GIFs have no sound, so the Audio card is disabled. Motion
+  blur still applies before the conversion. The GIF size estimate is rough
+  because it depends on how much of the screen moves.
+- **Fit size** targets 10, 25, or 50 MB for chat apps and issue trackers with an
+  upload cap. The video bitrate comes from the selected range's length minus
+  128 kbps of audio, with a 6% safety margin, and the copy is encoded twice with
+  libx264 so it lands under the limit. Progress covers both passes. Ranges too
+  long to reach a watchable bitrate show a warning and cannot be exported; pick
+  a shorter range or a larger limit.
+
+A GIF is named `recording-trim.gif` and a size-limited copy
+`recording-trim-25mb.mp4`, with `-blur` added after `-trim` when blur is on.
+
 You can also open the editor directly:
 
 ```sh

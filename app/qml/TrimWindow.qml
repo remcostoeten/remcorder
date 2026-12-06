@@ -25,6 +25,18 @@ Window {
     property string blurPreviewSplit: ""
     property string blurPreviewError: ""
     readonly property bool blurPreviewShowing: blurPreviewState === "ready"
+    property string exportFormat: "video"
+    property int gifWidth: 480
+    property int gifFps: 15
+    property int sizeLimitMegabytes: 25
+    property var mediaInfo: ({})
+    readonly property bool exportKeepsAudio: !muteAudio && exportVolume > 0.001
+    readonly property var exportEstimate: rangeInitialized
+        ? backend.exportEstimate(sourcePath, trimPlayer.duration / 1000,
+                                 trimRange.first.value, trimRange.second.value,
+                                 exportFormat, gifWidth, gifFps, sizeLimitMegabytes,
+                                 exportKeepsAudio, mediaInfo)
+        : ({ bytes: 0, label: "", fits: true })
 
     function openForSource(path) {
         sourcePath = path
@@ -35,10 +47,13 @@ Window {
         waveformPeaks = []
         waveformLoading = true
         backend.loadWaveform(path)
+        mediaInfo = ({})
+        backend.probeMedia(path)
         closeBlurPreview()
         rangeInitialized = false
         awaitingPreviewFrame = true
         motionBlur = false
+        exportFormat = "video"
         trimPreview.clear()
         show()
         raise()
@@ -108,9 +123,9 @@ Window {
     }
 
     width: 660
-    height: 840
+    height: 940
     minimumWidth: 540
-    minimumHeight: 740
+    minimumHeight: 840
     visible: false
     title: "Edit video · Remcorder"
     color: Theme.canvas
@@ -186,6 +201,11 @@ Window {
                 return
             trimWindow.blurPreviewError = message
             trimWindow.blurPreviewState = "failed"
+        }
+
+        function onMediaInfoReady(path, info) {
+            if (path === trimWindow.sourcePath)
+                trimWindow.mediaInfo = info
         }
 
         function onWaveformReady(path, peaks) {
@@ -808,7 +828,7 @@ Window {
             Card {
                 Layout.fillWidth: true
                 implicitHeight: audioColumn.implicitHeight + 24
-                enabled: trimWindow.hasAudio
+                enabled: trimWindow.hasAudio && trimWindow.exportFormat !== "gif"
                 opacity: enabled ? 1 : 0.45
 
                 ColumnLayout {
@@ -834,7 +854,9 @@ Window {
                             }
                             Text {
                                 Layout.fillWidth: true
-                                text: trimWindow.muteAudio
+                                text: trimWindow.exportFormat === "gif"
+                                    ? "GIFs have no sound."
+                                    : trimWindow.muteAudio
                                     ? "The copy is exported without sound."
                                     : "Lower the volume of the exported copy."
                                 color: Theme.inkDim
@@ -923,6 +945,116 @@ Window {
                 }
             }
 
+            Card {
+                Layout.fillWidth: true
+                implicitHeight: formatColumn.implicitHeight + 24
+
+                ColumnLayout {
+                    id: formatColumn
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Export as"
+                            color: Theme.ink
+                            font.family: Theme.sans
+                            font.pixelSize: 13
+                            font.weight: Font.Medium
+                        }
+
+                        Text {
+                            visible: trimWindow.exportEstimate.label.length > 0
+                            text: (trimWindow.exportFormat === "size" ? "Up to " : "About ")
+                                + trimWindow.exportEstimate.label
+                            color: trimWindow.exportEstimate.fits ? Theme.inkDim : Theme.signal
+                            font.family: Theme.mono
+                            font.pixelSize: 11
+                        }
+                    }
+
+                    Segmented {
+                        Layout.fillWidth: true
+                        implicitHeight: 36
+                        options: [
+                            { value: "video", label: "Video" },
+                            { value: "gif", label: "GIF" },
+                            { value: "size", label: "Fit size" }
+                        ]
+                        current: trimWindow.exportFormat
+                        onPicked: value => trimWindow.exportFormat = value
+                    }
+
+                    RowLayout {
+                        visible: trimWindow.exportFormat === "gif"
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Segmented {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 3
+                            implicitHeight: 32
+                            options: [
+                                { value: "480", label: "480 px" },
+                                { value: "720", label: "720 px" },
+                                { value: "0", label: "Original" }
+                            ]
+                            current: String(trimWindow.gifWidth)
+                            onPicked: value => trimWindow.gifWidth = Number(value)
+                            Accessible.description: "GIF width"
+                        }
+
+                        Segmented {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 2
+                            implicitHeight: 32
+                            options: [
+                                { value: "10", label: "10 fps" },
+                                { value: "15", label: "15 fps" },
+                                { value: "24", label: "24 fps" }
+                            ]
+                            current: String(trimWindow.gifFps)
+                            onPicked: value => trimWindow.gifFps = Number(value)
+                            Accessible.description: "GIF frame rate"
+                        }
+                    }
+
+                    Segmented {
+                        visible: trimWindow.exportFormat === "size"
+                        Layout.fillWidth: true
+                        implicitHeight: 32
+                        options: [
+                            { value: "10", label: "10 MB" },
+                            { value: "25", label: "25 MB" },
+                            { value: "50", label: "50 MB" }
+                        ]
+                        current: String(trimWindow.sizeLimitMegabytes)
+                        onPicked: value => trimWindow.sizeLimitMegabytes = Number(value)
+                        Accessible.description: "Size limit"
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        visible: trimWindow.exportFormat !== "video"
+                        text: trimWindow.exportFormat === "gif"
+                            ? "Sound is dropped. Size depends on how much moves on screen."
+                            : trimWindow.exportEstimate.fits
+                            ? "Encodes twice to land under " + trimWindow.sizeLimitMegabytes + " MB."
+                            : "Too long for " + trimWindow.sizeLimitMegabytes
+                              + " MB. Shorten the range or pick a larger limit."
+                        color: trimWindow.exportEstimate.fits ? Theme.inkDim : Theme.signal
+                        font.family: Theme.sans
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
@@ -942,7 +1074,12 @@ Window {
                         && !backend.processingTrim
                         && !backend.recording
                         && trimRange.second.value - trimRange.first.value >= 0.25
-                    text: trimWindow.motionBlur ? "Export blurred copy" : "Export trimmed copy"
+                        && trimWindow.exportEstimate.fits
+                    text: trimWindow.exportFormat === "gif"
+                        ? "Export GIF"
+                        : trimWindow.exportFormat === "size"
+                        ? "Export under " + trimWindow.sizeLimitMegabytes + " MB"
+                        : trimWindow.motionBlur ? "Export blurred copy" : "Export trimmed copy"
                     onClicked: {
                         trimPlayer.pause()
                         trimWindow.closeBlurPreview()
@@ -952,7 +1089,11 @@ Window {
                             trimRange.second.value,
                             trimWindow.motionBlur,
                             trimWindow.motionBlurStrength,
-                            trimWindow.muteAudio ? 0 : trimWindow.exportVolume)
+                            trimWindow.muteAudio ? 0 : trimWindow.exportVolume,
+                            trimWindow.exportFormat,
+                            trimWindow.gifWidth,
+                            trimWindow.gifFps,
+                            trimWindow.sizeLimitMegabytes)
                         trimWindow.dismiss()
                     }
                 }
