@@ -242,7 +242,8 @@ public:
                                 const QString &format,
                                 int gifWidth,
                                 int gifFps,
-                                int sizeLimitMegabytes);
+                                int sizeLimitMegabytes,
+                                const QVariantList &zoomKeyframes);
     Q_INVOKABLE QVariantMap exportEstimate(const QString &source,
                                            double sourceSeconds,
                                            double startSeconds,
@@ -254,6 +255,9 @@ public:
                                            int sizeLimitMegabytes,
                                            bool keepAudio,
                                            const QVariantMap &media) const;
+    Q_INVOKABLE QVariantMap autoZoomData(const QString &path);
+    Q_INVOKABLE QVariantList normalizeZoomKeyframes(const QVariantList &keyframes, int width, int height) const;
+    Q_INVOKABLE QVariantMap zoomWindow(const QVariantList &keyframes, double seconds, int width, int height) const;
     Q_INVOKABLE void probeMedia(const QString &path);
     Q_INVOKABLE void loadWaveform(const QString &path);
     Q_INVOKABLE void cancelWaveform();

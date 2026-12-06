@@ -33,6 +33,8 @@ qt_add_executable(remcorder
     app/Branding.h
     app/DaemonClient.cpp
     app/DaemonClient.h
+    app/AutoZoom.cpp
+    app/AutoZoom.h
     app/ExportPresets.cpp
     app/ExportPresets.h
     app/GlobalShortcuts.cpp
@@ -204,6 +206,24 @@ if(REMCORDER_BUILD_TESTS)
     target_include_directories(segmentexports-tests PRIVATE app)
     target_link_libraries(segmentexports-tests PRIVATE Qt6::Test Qt6::Core)
     add_test(NAME segmentexports COMMAND segmentexports-tests)
+
+    qt_add_executable(autozoom-tests
+        tests/autozoom.cpp
+        app/AutoZoom.cpp app/AutoZoom.h
+        app/ExportPresets.cpp app/ExportPresets.h
+    )
+    target_include_directories(autozoom-tests PRIVATE app)
+    target_link_libraries(autozoom-tests PRIVATE Qt6::Test Qt6::Core)
+    add_test(NAME autozoom COMMAND autozoom-tests)
+
+    qt_add_executable(zoomexports-tests
+        tests/zoomexports.cpp
+        app/AutoZoom.cpp app/AutoZoom.h
+        app/ExportPresets.cpp app/ExportPresets.h
+    )
+    target_include_directories(zoomexports-tests PRIVATE app)
+    target_link_libraries(zoomexports-tests PRIVATE Qt6::Test Qt6::Core)
+    add_test(NAME zoomexports COMMAND zoomexports-tests)
 
     qt_add_executable(globalshortcuts-tests
         tests/globalshortcuts.cpp

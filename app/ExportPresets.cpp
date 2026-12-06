@@ -41,6 +41,15 @@ QString seconds(double value)
     return QString::number(value, 'f', 3);
 }
 
+QString withZoom(const ExportRange &range, const QString &filter)
+{
+    if (range.zoomFilter.isEmpty())
+        return filter;
+    if (filter.isEmpty())
+        return range.zoomFilter;
+    return range.zoomFilter + QLatin1Char(',') + filter;
+}
+
 int graphAudioStreams(int audioStreams)
 {
     return audioStreams < 0 ? 1 : audioStreams;
@@ -156,7 +165,9 @@ QString segmentFilter(const ExportRange &range, const QString &videoFilter, int 
     const double gain = qBound(0.0, volume, 1.0);
     QStringList parts;
 
-    QString videoSplit = QStringLiteral("[0:v:0]split=%1").arg(count);
+    QString videoSplit = QStringLiteral("[0:v:0]%1split=%2")
+                             .arg(range.zoomFilter.isEmpty() ? QString() : range.zoomFilter + QLatin1Char(','))
+                             .arg(count);
     for (int index = 0; index < count; ++index)
         videoSplit += QStringLiteral("[vs%1]").arg(index);
     parts.append(videoSplit);
@@ -216,8 +227,9 @@ QStringList videoArguments(const VideoPlan &plan)
         arguments.append(segmentGraphArguments(plan.range, plan.prefilter,
                                                keepAudio ? streams : 0, gain));
     } else {
-        if (!plan.prefilter.isEmpty())
-            arguments.append({QStringLiteral("-vf"), plan.prefilter});
+        const QString filter = withZoom(plan.range, plan.prefilter);
+        if (!filter.isEmpty())
+            arguments.append({QStringLiteral("-vf"), filter});
         arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
         if (keepAudio)
             arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
@@ -358,11 +370,11 @@ QString gifFilter(const QString &prefilter, int width, int fps)
 QStringList gifArguments(const GifPlan &plan)
 {
     QStringList arguments = rangeArguments(plan.range);
-    const QString filter = gifFilter(plan.prefilter, plan.width, plan.fps);
     if (plan.range.segments.isEmpty())
-        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0"), QStringLiteral("-vf"), filter});
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0"), QStringLiteral("-vf"),
+                          gifFilter(withZoom(plan.range, plan.prefilter), plan.width, plan.fps)});
     else
-        arguments.append(segmentGraphArguments(plan.range, filter, 0, 1.0));
+        arguments.append(segmentGraphArguments(plan.range, gifFilter(plan.prefilter, plan.width, plan.fps), 0, 1.0));
     arguments.append({
         QStringLiteral("-an"),
         QStringLiteral("-loop"), QStringLiteral("0"),
@@ -386,7 +398,7 @@ QStringList sizeLimitPassArguments(const SizeLimitPlan &plan, int pass)
         arguments.append(segmentGraphArguments(plan.range, filters.join(QLatin1Char(',')),
                                                keepAudio ? streams : 0, plan.volume));
     } else {
-        arguments.append({QStringLiteral("-vf"), filters.join(QLatin1Char(','))});
+        arguments.append({QStringLiteral("-vf"), withZoom(plan.range, filters.join(QLatin1Char(',')))});
         arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
         if (keepAudio)
             arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});

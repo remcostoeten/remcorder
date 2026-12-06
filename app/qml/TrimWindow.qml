@@ -45,6 +45,36 @@ Window {
         const at = trimPlayer.position / 1000
         return at - segments[index].start >= 0.1 && segments[index].end - at >= 0.1
     }
+    property bool zoomAvailable: false
+    property bool zoomEstimated: false
+    property bool autoZoom: false
+    property var zoomKeyframes: []
+    property int zoomWidth: 0
+    property int zoomHeight: 0
+    property string zoomMessage: ""
+    property int selectedKeyframe: -1
+    property int draggingKeyframe: -1
+    property real dragSeconds: 0
+    readonly property var currentKeyframe: selectedKeyframe >= 0 && selectedKeyframe < zoomKeyframes.length
+        ? zoomKeyframes[selectedKeyframe]
+        : null
+    readonly property bool zoomEditing: autoZoom && zoomKeyframes.length > 0
+    readonly property var zoomView: zoomEditing
+        ? backend.zoomWindow(zoomKeyframes, trimPlayer.position / 1000, zoomWidth, zoomHeight)
+        : ({ x: 0, y: 0, width: 1, height: 1 })
+    readonly property bool zoomHasClicks: zoomAvailable && zoomMessage.length === 0
+    readonly property string zoomHint: {
+        if (!zoomHasClicks)
+            return zoomMessage
+        if (zoomKeyframes.length === 0)
+            return "Every zoom is removed. Reset brings them back."
+        let hint = currentKeyframe
+            ? "Drag the selected zoom along the timeline to move it, or pick another level."
+            : "Zooms in where you clicked and eases back out after a pause. Pick a zoom on the timeline to edit it."
+        if (zoomEstimated)
+            hint += " Positions are estimated from mouse movement, so check each zoom."
+        return hint
+    }
     readonly property bool exportKeepsAudio: !muteAudio && exportVolume > 0.001
     readonly property var exportEstimate: rangeInitialized
         ? backend.exportEstimate(sourcePath, trimPlayer.duration / 1000,
@@ -104,6 +134,63 @@ Window {
         updateCurrentSegment({ speed: speed, removed: false })
     }
 
+    function loadAutoZoom(path) {
+        const data = backend.autoZoomData(path)
+        zoomAvailable = data.available
+        zoomEstimated = data.estimated
+        zoomWidth = data.width
+        zoomHeight = data.height
+        zoomMessage = data.message
+        zoomKeyframes = data.keyframes
+        autoZoom = data.available && data.keyframes.length > 0
+        selectedKeyframe = -1
+        draggingKeyframe = -1
+    }
+
+    function applyKeyframes(list, focusStart) {
+        const next = backend.normalizeZoomKeyframes(list, zoomWidth, zoomHeight)
+        let index = -1
+        for (let i = 0; i < next.length; ++i) {
+            if (index < 0 || Math.abs(next[i].start - focusStart) < Math.abs(next[index].start - focusStart))
+                index = i
+        }
+        zoomKeyframes = next
+        selectedKeyframe = focusStart === undefined ? -1 : index
+    }
+
+    function selectKeyframe(index) {
+        if (zoomKeyframes.length === 0)
+            return
+        selectedKeyframe = Math.max(0, Math.min(zoomKeyframes.length - 1, index))
+        const keyframe = zoomKeyframes[selectedKeyframe]
+        seekTo((keyframe.start + keyframe.end) / 2 * 1000)
+    }
+
+    function updateCurrentKeyframe(changes) {
+        if (!currentKeyframe)
+            return
+        const next = zoomKeyframes.slice()
+        next[selectedKeyframe] = Object.assign({}, currentKeyframe, changes)
+        applyKeyframes(next, next[selectedKeyframe].start)
+    }
+
+    function moveCurrentKeyframe(start) {
+        if (!currentKeyframe)
+            return
+        const begin = Math.max(0, start)
+        updateCurrentKeyframe({ start: begin, end: begin + currentKeyframe.end - currentKeyframe.start })
+    }
+
+    function removeCurrentKeyframe() {
+        if (!currentKeyframe)
+            return
+        const next = zoomKeyframes.slice()
+        const removed = selectedKeyframe
+        next.splice(removed, 1)
+        zoomKeyframes = next
+        selectedKeyframe = next.length === 0 ? -1 : Math.min(removed, next.length - 1)
+    }
+
     function followSegments() {
         const index = segmentIndexAt(trimPlayer.position / 1000)
         if (index < 0)
@@ -131,6 +218,7 @@ Window {
         backend.loadWaveform(path)
         mediaInfo = ({})
         backend.probeMedia(path)
+        loadAutoZoom(path)
         closeBlurPreview()
         rangeInitialized = false
         awaitingPreviewFrame = true
@@ -207,9 +295,9 @@ Window {
     }
 
     width: 660
-    height: 940
+    height: 1020
     minimumWidth: 540
-    minimumHeight: 840
+    minimumHeight: 900
     visible: false
     title: "Edit video · Remcorder"
     color: Theme.canvas
@@ -276,7 +364,12 @@ Window {
     Shortcut {
         sequences: [StandardKey.Delete, "Backspace"]
         enabled: trimWindow.rangeInitialized
-        onActivated: trimWindow.toggleCurrentSegment()
+        onActivated: {
+            if (zoomStrip.activeFocus)
+                trimWindow.removeCurrentKeyframe()
+            else
+                trimWindow.toggleCurrentSegment()
+        }
     }
 
     Shortcut {
@@ -454,6 +547,7 @@ Window {
                 clip: true
 
                 Image {
+                    id: previewFrame
                     anchors.fill: parent
                     anchors.margins: 1
                     source: trimPreview.available
@@ -461,6 +555,22 @@ Window {
                         : ""
                     cache: false
                     fillMode: Image.PreserveAspectFit
+                }
+
+                Rectangle {
+                    readonly property real frameX: previewFrame.x + (previewFrame.width - previewFrame.paintedWidth) / 2
+                    readonly property real frameY: previewFrame.y + (previewFrame.height - previewFrame.paintedHeight) / 2
+
+                    x: frameX + trimWindow.zoomView.x * previewFrame.paintedWidth
+                    y: frameY + trimWindow.zoomView.y * previewFrame.paintedHeight
+                    width: trimWindow.zoomView.width * previewFrame.paintedWidth
+                    height: trimWindow.zoomView.height * previewFrame.paintedHeight
+                    visible: trimWindow.zoomEditing && trimWindow.zoomView.width < 0.995
+                        && !trimWindow.blurPreviewShowing && trimPreview.available
+                    color: "transparent"
+                    radius: 4
+                    border.width: 2
+                    border.color: Theme.focusBlue
                 }
 
                 Image {
@@ -868,6 +978,104 @@ Window {
                 }
             }
 
+            Item {
+                id: zoomStrip
+
+                Layout.fillWidth: true
+                Layout.preferredHeight: 20
+                visible: trimWindow.zoomEditing
+                activeFocusOnTab: true
+                Accessible.role: Accessible.List
+                Accessible.name: "Zoom keyframes"
+                Accessible.description: "Left and Right pick a zoom. Shift with Left or Right moves it, "
+                    + "Delete removes it and Escape clears the selection."
+
+                readonly property real seconds: Math.max(0.001, trimPlayer.duration / 1000)
+
+                function step(delta, event) {
+                    if ((event.modifiers & Qt.ShiftModifier) && trimWindow.currentKeyframe)
+                        trimWindow.moveCurrentKeyframe(trimWindow.currentKeyframe.start + delta * 0.25)
+                    else
+                        trimWindow.selectKeyframe(trimWindow.selectedKeyframe + delta)
+                }
+
+                Keys.onLeftPressed: event => step(-1, event)
+                Keys.onRightPressed: event => step(1, event)
+                Keys.onEscapePressed: trimWindow.selectedKeyframe = -1
+
+                Repeater {
+                    model: trimWindow.zoomKeyframes
+
+                    Rectangle {
+                        id: keyframeBlock
+
+                        required property var modelData
+                        required property int index
+                        readonly property bool selected: index === trimWindow.selectedKeyframe
+                        readonly property real start: index === trimWindow.draggingKeyframe
+                            ? trimWindow.dragSeconds
+                            : modelData.start
+
+                        x: scrubBar.trackX + start / zoomStrip.seconds * scrubBar.trackWidth
+                        width: Math.max(10, (modelData.end - modelData.start) / zoomStrip.seconds * scrubBar.trackWidth)
+                        height: zoomStrip.height
+                        radius: 6
+                        color: selected ? "#0E1620" : Theme.surfaceHi
+                        border.width: 1
+                        border.color: selected
+                            ? (zoomStrip.activeFocus ? Theme.focusBlue : "#233752")
+                            : Theme.stroke
+
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+
+                        Text {
+                            anchors.centerIn: parent
+                            width: parent.width - 4
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
+                            text: Number(keyframeBlock.modelData.zoom) + "x"
+                            color: keyframeBlock.selected ? Theme.focusInk : Theme.inkDim
+                            font.family: Theme.mono
+                            font.pixelSize: 10
+                        }
+
+                        MouseArea {
+                            property real pressX: 0
+                            property bool moved: false
+
+                            anchors.fill: parent
+                            cursorShape: pressed && moved ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                            onPressed: mouse => {
+                                trimWindow.selectedKeyframe = keyframeBlock.index
+                                zoomStrip.forceActiveFocus()
+                                pressX = mapToItem(zoomStrip, mouse.x, 0).x
+                                moved = false
+                            }
+                            onPositionChanged: mouse => {
+                                const dx = mapToItem(zoomStrip, mouse.x, 0).x - pressX
+                                if (!moved && Math.abs(dx) < 4)
+                                    return
+                                moved = true
+                                trimWindow.dragSeconds = Math.max(0, keyframeBlock.modelData.start
+                                    + dx / scrubBar.trackWidth * zoomStrip.seconds)
+                                trimWindow.draggingKeyframe = keyframeBlock.index
+                            }
+                            onReleased: {
+                                if (!moved) {
+                                    trimWindow.selectKeyframe(keyframeBlock.index)
+                                    return
+                                }
+                                const start = trimWindow.dragSeconds
+                                trimWindow.draggingKeyframe = -1
+                                trimWindow.moveCurrentKeyframe(start)
+                            }
+                            onCanceled: trimWindow.draggingKeyframe = -1
+                        }
+                    }
+                }
+            }
+
             RowLayout {
                 Layout.fillWidth: true
 
@@ -940,6 +1148,107 @@ Window {
                     current: trimWindow.currentSegment ? String(trimWindow.currentSegment.speed) : "1"
                     onPicked: value => trimWindow.setCurrentSpeed(Number(value))
                     Accessible.description: "Speed of the selected segment. Shortcuts: 1, 2, 4, 8"
+                }
+            }
+
+            Card {
+                Layout.fillWidth: true
+                implicitHeight: zoomColumn.implicitHeight + 24
+                border.color: trimWindow.zoomEditing ? "#233752" : Theme.stroke
+
+                Behavior on border.color { ColorAnimation { duration: 180 } }
+
+                ColumnLayout {
+                    id: zoomColumn
+                    anchors.fill: parent
+                    anchors.margins: 12
+                    spacing: 10
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 2
+
+                            Text {
+                                text: "Auto-zoom"
+                                color: Theme.ink
+                                font.family: Theme.sans
+                                font.pixelSize: 13
+                                font.weight: Font.Medium
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                text: trimWindow.zoomHint
+                                color: Theme.inkDim
+                                font.family: Theme.sans
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+
+                        ModernSwitch {
+                            checked: trimWindow.autoZoom
+                            enabled: trimWindow.zoomHasClicks
+                            tint: Theme.focusBlue
+                            onToggled: trimWindow.autoZoom = checked
+                            Accessible.name: "Zoom in on clicks in the exported copy"
+                        }
+                    }
+
+                    RowLayout {
+                        visible: trimWindow.autoZoom && trimWindow.zoomHasClicks
+                            && (trimWindow.currentKeyframe !== null || trimWindow.zoomKeyframes.length === 0)
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Segmented {
+                            Layout.preferredWidth: 168
+                            implicitHeight: 32
+                            visible: trimWindow.currentKeyframe !== null
+                            options: [
+                                { value: "1.5", label: "1.5x" },
+                                { value: "2", label: "2x" },
+                                { value: "3", label: "3x" }
+                            ]
+                            current: trimWindow.currentKeyframe ? String(trimWindow.currentKeyframe.zoom) : ""
+                            onPicked: value => trimWindow.updateCurrentKeyframe({ zoom: Number(value) })
+                            Accessible.description: "Zoom level of the selected zoom"
+                        }
+
+                        GhostButton {
+                            implicitHeight: 32
+                            glyph: "clock"
+                            text: "Start here"
+                            visible: trimWindow.currentKeyframe !== null
+                            Accessible.name: "Start the selected zoom at the playhead"
+                            onClicked: trimWindow.moveCurrentKeyframe(trimPlayer.position / 1000)
+                        }
+
+                        GhostButton {
+                            implicitHeight: 32
+                            glyph: "trash"
+                            text: "Remove"
+                            visible: trimWindow.currentKeyframe !== null
+                            Accessible.name: "Remove the selected zoom"
+                            Accessible.description: "Shortcut: Delete while the zoom row has focus"
+                            onClicked: trimWindow.removeCurrentKeyframe()
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        GhostButton {
+                            implicitHeight: 32
+                            fill: "transparent"
+                            bordered: false
+                            text: "Reset"
+                            textColor: Theme.inkDim
+                            Accessible.name: "Rebuild the zooms from the click log"
+                            onClicked: trimWindow.loadAutoZoom(trimWindow.sourcePath)
+                        }
+                    }
                 }
             }
 
@@ -1344,7 +1653,8 @@ Window {
                             trimWindow.exportFormat,
                             trimWindow.gifWidth,
                             trimWindow.gifFps,
-                            trimWindow.sizeLimitMegabytes)
+                            trimWindow.sizeLimitMegabytes,
+                            trimWindow.zoomEditing ? trimWindow.zoomKeyframes : [])
                         trimWindow.dismiss()
                     }
                 }

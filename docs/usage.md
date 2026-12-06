@@ -188,6 +188,52 @@ sped-up segments. Export joins the kept segments in one FFmpeg pass with the
 audio, motion blur and format choices below applied; sped-up audio keeps its
 pitch.
 
+### Auto-zoom
+
+While a monitor or region recording runs, including instant replay, the daemon
+logs mouse button presses and the cursor position (ten samples a second) to a
+click log next to the video, `<name>.clicks.json`. Times are seconds into the
+video with paused stretches left out, and the log stores the captured area so
+positions map to video pixels. Renaming a recording from the app moves its
+click log along, and muting keeps it, since the file stays in place.
+
+When the opened video has a click log, the **Auto-zoom** card is on and a row of
+zooms appears under the segment strip. Each zoom eases in just before a click,
+stays in while further clicks land nearby within a few seconds, and eases back
+out 1.5 seconds after the last one. A blue frame on the preview shows the part
+of the screen the copy keeps at the playhead.
+
+Click a zoom, or Tab to the row and use Left and Right, to select it and jump
+to it. Drag it, or press Shift with Left or Right, to move it. With a zoom
+selected, pick **1.5x**, **2x** or **3x**, **Start here** to move it to the
+playhead, or **Remove** (or Delete while the row has focus). Escape clears the
+selection and **Reset** rebuilds every zoom from the click log. Turning the
+card off exports without zooming.
+
+Export renders the zoom at the source resolution before cutting and speeding up
+segments, so zooms stay on the frames they belong to, and it combines with
+motion blur, GIF and Fit size.
+
+Limits:
+
+- Clicks are read from `/dev/input`, so they need the `input` group described
+  under [Keystroke overlay](#keystroke-overlay). Touchpad taps are tap-to-click
+  gestures that the touchpad never reports as a button, so only physical
+  touchpad clicks count.
+- On KDE Plasma the daemon loads a small KWin script for the length of the
+  recording that reports the true cursor position over D-Bus, without extra
+  permissions. Elsewhere the position is estimated by adding up raw mouse
+  movement from the middle of the capture. That ignores pointer acceleration
+  and cannot see touchpads or tablets, so zooms can land off target; the editor
+  says so, and you can move or remove them.
+- Portal window captures get no click log, because the window has no fixed
+  place on screen to map clicks to.
+- With several monitors and the **Primary display** capture, the daemon maps
+  clicks to the first monitor gpu-screen-recorder lists. Pick a monitor by name
+  for an exact match.
+- A saved replay's click log covers the saved file's length as measured with
+  `ffprobe`, or the replay length when `ffprobe` is missing.
+
 The **Audio** card lowers the volume of the copy (0 to 100%) or mutes it, which
 drops the audio track entirely. The preview plays at the same volume once you
 press Play, and the waveform scales to match. Files without audio show

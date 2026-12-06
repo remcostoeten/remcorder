@@ -42,6 +42,7 @@ struct ExportRange
     double durationSeconds = 0.0;
     QList<Segment> segments;
     double frameRate = 0.0;
+    QString zoomFilter;
 };
 
 struct SizeLimitPlan
@@ -143,9 +144,11 @@ QString atempoChain(double speed);
  * @name segmentFilter
  * @description Builds one filtergraph that trims every kept segment, speeds
  * it up with setpts and atempo, joins the pieces with concat and then runs the
- * video filter over the result. Video ends in [vout] and each of the given
- * audio streams in [aout0], [aout1] and so on. Segment times are relative to
- * the range start, since FFmpeg seeks there before decoding.
+ * video filter over the result. The range's zoom filter runs on the source
+ * before it is cut, so zoom timing follows the cuts and speed changes. Video
+ * ends in [vout] and each of the given audio streams in [aout0], [aout1] and
+ * so on. Segment times are relative to the range start, since FFmpeg seeks
+ * there before decoding.
  *
  * @example
  * const QString graph = segmentFilter(range, QStringLiteral("fps=60.000"), 1, 0.5);
@@ -156,7 +159,8 @@ QString segmentFilter(const ExportRange &range, const QString &videoFilter, int 
  * @name videoArguments
  * @description Builds the FFmpeg arguments for a normal video export with the
  * given encoder, volume and optional prefilter such as motion blur, cutting and
- * speeding up segments when the range has any.
+ * speeding up segments when the range has any. The range's zoom filter runs
+ * before the prefilter.
  *
  * @example
  * process.start(ffmpeg, videoArguments(plan));
