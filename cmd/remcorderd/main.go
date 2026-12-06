@@ -42,19 +42,22 @@ func main() {
 		region     = flag.String("region", "", "region to capture as WxH+X+Y when -capture is region")
 		fps        = flag.Int("fps", 60, "maximum recording frame rate")
 		audio      = flag.String("audio", "default_output", "audio source; empty disables audio")
-		codec      = flag.String("codec", "h264", "video codec")
+		codec      = flag.String("codec", "vp9", "video codec")
 		quality    = flag.String("quality", "very_high", "recording quality")
 		cursor     = flag.Bool("cursor", true, "include the pointer in recordings")
+		replay     = flag.Int("replay-seconds", recorder.DefaultReplaySeconds, "seconds instant replay keeps in memory")
 
 		showKeys  = flag.Bool("keystrokes", false, "publish pressed keys by default; the app can override this per recording")
 		keysHold  = flag.Float64("keystroke-hold", 2.5, "seconds a keystroke stays on screen after the last press")
 		keysLimit = flag.Int("keystroke-limit", 12, "maximum number of keystrokes shown side by side")
 
-		stateFile string
-		keysFile  string
+		stateFile   string
+		keysFile    string
+		profileFile string
 	)
 	flag.StringVar(&stateFile, "state-file", "", "JSON state snapshot path (defaults beside the socket)")
 	flag.StringVar(&keysFile, "keystroke-file", "", "JSON keystroke snapshot path (defaults beside the socket)")
+	flag.StringVar(&profileFile, "profile", "", "recording profile the app saves; it overrides the flags above (defaults to ~/.config/remcorder/profile.json)")
 	flag.Parse()
 	if stateFile == "" {
 		stateFile = filepath.Join(filepath.Dir(*socketPath), "state.json")
@@ -74,14 +77,24 @@ func main() {
 		Cursor:          *cursor,
 		Keystrokes:      *showKeys,
 		KeystrokeHold:   *keysHold,
+		ReplaySeconds:   *replay,
 	})
 	if err != nil {
 		log.Fatal(err)
+	}
+	if profileFile == "" {
+		if profileFile, err = recorder.DefaultProfilePath(); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := engine.LoadProfile(profileFile); err != nil {
+		log.Printf("ignoring saved profile: %v", err)
 	}
 	listener, err := listen(*socketPath)
 	if err != nil {
 		log.Fatal(err)
 	}
+	events := newEventHub()
 	monitor := keystrokes.NewMonitor(
 		keystrokes.Config{
 			Hold:      time.Duration(*keysHold * float64(time.Second)),
@@ -91,6 +104,7 @@ func main() {
 			if err := publishJSON(keysFile, snapshot); err != nil {
 				log.Printf("publish keystrokes: %v", err)
 			}
+			events.publish(control.Event{Type: "keys", Keys: &snapshot})
 		},
 	)
 	keys := newKeystrokeSwitch(monitor, func(err error) {
@@ -105,6 +119,7 @@ func main() {
 		if err := publishJSON(stateFile, state); err != nil {
 			log.Printf("publish state: %v", err)
 		}
+		events.publish(control.Event{Type: "state", State: &state})
 		if state.Keystrokes {
 			monitor.SetHold(time.Duration(state.KeystrokeHold * float64(time.Second)))
 		}
@@ -118,16 +133,10 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	var clients sync.WaitGroup
+	var requests sync.WaitGroup
 	go func() {
 		<-ctx.Done()
 		_ = listener.Close()
-
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer stopCancel()
-		if _, err := engine.Stop(stopCtx); err != nil && !errors.Is(err, recorder.ErrNotRecording) {
-			log.Printf("could not finalize active recording: %v", err)
-		}
 	}()
 
 	log.Printf("ready on %s; recordings go to %s", *socketPath, *outputDir)
@@ -141,13 +150,22 @@ func main() {
 			continue
 		}
 
-		clients.Add(1)
+		requests.Add(1)
 		go func() {
-			defer clients.Done()
-			handle(conn, engine)
+			defer requests.Done()
+			handle(conn, engine, events)
 		}()
 	}
-	clients.Wait()
+	requests.Wait()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 12*time.Second)
+	if _, err := engine.Stop(stopCtx); err != nil && !errors.Is(err, recorder.ErrNotRecording) {
+		log.Printf("could not finalize active recording: %v", err)
+	}
+	if _, err := engine.StopReplay(stopCtx); err != nil && !errors.Is(err, recorder.ErrReplayInactive) {
+		log.Printf("could not stop instant replay: %v", err)
+	}
+	stopCancel()
+	events.close()
 }
 
 func reportKeyboards() {
@@ -221,21 +239,31 @@ func listen(socketPath string) (net.Listener, error) {
 	return listener, nil
 }
 
-func handle(conn net.Conn, engine *recorder.Recorder) {
-	defer conn.Close()
+func handle(conn net.Conn, engine *recorder.Recorder, events *eventHub) {
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	var request control.Request
 	if err := json.NewDecoder(io.LimitReader(conn, 64<<10)).Decode(&request); err != nil {
 		writeResponse(conn, control.Response{OK: false, Error: "invalid request: " + err.Error()})
+		_ = conn.Close()
 		return
 	}
+	if request.Action == control.ActionSubscribe {
+		events.subscribe(conn, engine)
+		return
+	}
+	defer conn.Close()
 
 	var (
-		state recorder.State
-		err   error
+		state   recorder.State
+		profile *recorder.StartOptions
+		err     error
 	)
 	switch request.Action {
+	case control.ActionConfigure:
+		var merged recorder.StartOptions
+		merged, state, err = engine.Configure(request.Options)
+		profile = &merged
 	case control.ActionStatus:
 		state = engine.State()
 	case control.ActionStart:
@@ -256,7 +284,7 @@ func handle(conn net.Conn, engine *recorder.Recorder) {
 		state, err = engine.Discard(ctx)
 		cancel()
 	case control.ActionToggle:
-		if engine.State().Recording {
+		if current := engine.State(); current.Recording || current.StartingAt != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			state, err = engine.Stop(ctx)
 			cancel()
@@ -279,12 +307,22 @@ func handle(conn net.Conn, engine *recorder.Recorder) {
 		state, err = engine.CancelSelection()
 	case control.ActionRename:
 		state, err = engine.Rename(request.Path)
+	case control.ActionReplayStart:
+		state, err = engine.StartReplay(request.Options)
+	case control.ActionReplayStop:
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		state, err = engine.StopReplay(ctx)
+		cancel()
+	case control.ActionSaveReplay:
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		state, err = engine.SaveReplay(ctx)
+		cancel()
 	default:
 		err = fmt.Errorf("unknown action %q", request.Action)
 		state = engine.State()
 	}
 
-	response := control.Response{OK: err == nil, State: state}
+	response := control.Response{OK: err == nil, State: state, Profile: profile}
 	if err != nil {
 		response.Error = err.Error()
 	}

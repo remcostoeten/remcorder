@@ -51,6 +51,7 @@ ApplicationWindow {
     onLiveChanged: {
         if (live) {
             restoreOnStop = root.visible
+            windowChrome.followScreen(pill, root)
             root.hide()
             pill.show()
         } else {
@@ -105,7 +106,7 @@ ApplicationWindow {
 
     RecordingPill { id: pill }
 
-    AnnotationTools { id: annotations }
+    AnnotationTools { id: annotations; clickThroughWindow: pill }
 
     KeystrokeWindow {
         visible: pill.visible && !pill.counting && backend.showKeystrokes
@@ -263,6 +264,7 @@ ApplicationWindow {
             color: "#1B1910"
             border.width: 1
             border.color: "#3A3520"
+            clip: true
 
             RowLayout {
                 anchors.fill: parent
@@ -282,6 +284,7 @@ ApplicationWindow {
                     color: "#E4DCB4"
                     font.family: Theme.sans
                     font.pixelSize: 12
+                    maximumLineCount: 1
                     elide: Text.ElideRight
 
                     ToolTip.visible: errorHover.hovered
@@ -475,10 +478,16 @@ ApplicationWindow {
                 && !backend.choosingSource
                 && !backend.awaitingFirstFrame
                 && !regionMissing
-            glyph: root.busy || backend.choosingSource ? "" : "record"
-            tint: root.busy ? Theme.focusBlue : Theme.signal
+            glyph: root.busy || backend.choosingSource || backend.countingDown
+                ? ""
+                : backend.recording ? "stop" : "record"
+            tint: root.busy || backend.countingDown ? Theme.focusBlue : Theme.signal
             text: backend.processingTrim
                 ? "Exporting trim…  " + backend.trimProgress + "%"
+                : backend.countingDown
+                ? "Starting in " + backend.countdownRemaining + "s · Cancel"
+                : backend.recording && !backend.awaitingFirstFrame
+                ? "Stop recording · " + backend.formatDuration(backend.durationSeconds)
                 : backend.choosingSource
                 ? "Waiting for your pick…"
                 : backend.awaitingFirstFrame
@@ -488,7 +497,30 @@ ApplicationWindow {
                 : backend.startDelaySeconds > 0
                 ? "Start recording in " + backend.startDelaySeconds + "s"
                 : "Start recording"
-            onClicked: backend.startRecording()
+            onClicked: backend.recording ? backend.stopRecording() : backend.startRecording()
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: backend.replayArmed && !root.live
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                text: "Instant replay on · recording turns it off"
+                color: Theme.inkFaint
+                font.family: Theme.sans
+                font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+            GhostButton {
+                implicitHeight: 30
+                glyph: "clock"
+                text: backend.replaySaving ? "Saving…" : "Save last " + backend.replaySeconds + "s"
+                enabled: !backend.replaySaving
+                Accessible.name: "Save the last " + backend.replaySeconds + " seconds"
+                onClicked: backend.saveReplay()
+            }
         }
 
         SavedRecordingCard {
@@ -943,7 +975,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         text: annotations.penEnabled && annotationInput.error.length > 0
                             ? annotationInput.error
-                            : "Double-tap left Shift to toggle drawing. Double right-click for colors; scroll for size."
+                            : "Double-tap left Shift to toggle drawing. Double right-click while drawing for colors; scroll for size."
                         color: annotationInput.error.length > 0 ? Theme.amber : Theme.inkFaint
                         font.family: Theme.sans
                         font.pixelSize: 11
@@ -953,6 +985,36 @@ ApplicationWindow {
                 ModernSwitch {
                     checked: annotations.penEnabled
                     onToggled: annotations.penEnabled = checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: annotations.penEnabled
+                spacing: 8
+                Text {
+                    Layout.fillWidth: true
+                    text: "Pen color"
+                    color: Theme.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+                Repeater {
+                    model: annotations.penColors
+                    delegate: AbstractButton {
+                        required property string modelData
+                        objectName: "settingsPenColor" + modelData
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        Accessible.name: "Pen color " + modelData
+                        onClicked: annotations.penColor = modelData
+                        background: Rectangle {
+                            radius: 11
+                            color: parent.modelData
+                            border.width: annotations.penColor.toString() === parent.modelData.toLowerCase() ? 2 : 0
+                            border.color: Theme.focusInk
+                        }
+                    }
                 }
             }
 
@@ -1022,6 +1084,54 @@ ApplicationWindow {
                 ModernSwitch {
                     checked: backend.webcamEnabled
                     onToggled: backend.webcamEnabled = checked
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                visible: backend.webcamEnabled
+
+                Text {
+                    text: "Camera"
+                    color: Theme.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+
+                DeviceCombo {
+                    Layout.fillWidth: true
+                    implicitHeight: 32
+                    visible: cameras.videoInputs.length > 0
+                    textRole: "description"
+                    valueRole: "id"
+                    model: cameras.videoInputs
+                    currentIndex: {
+                        const inputs = cameras.videoInputs
+                        const wanted = backend.webcamDevice.length > 0
+                            ? backend.webcamDevice
+                            : cameras.defaultVideoInput.id
+                        for (let i = 0; i < inputs.length; ++i) {
+                            if (inputs[i].id === wanted)
+                                return i
+                        }
+                        for (let i = 0; i < inputs.length; ++i) {
+                            if (inputs[i].id === cameras.defaultVideoInput.id)
+                                return i
+                        }
+                        return 0
+                    }
+                    onActivated: backend.webcamDevice = String(currentValue)
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: cameras.videoInputs.length === 0
+                    text: "No camera detected"
+                    horizontalAlignment: Text.AlignRight
+                    color: Theme.inkFaint
+                    font.family: Theme.sans
+                    font.pixelSize: 12
                 }
             }
 
@@ -1164,36 +1274,6 @@ ApplicationWindow {
                     onToggled: backend.webcamMirrored = checked
                 }
             }
-
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                visible: backend.webcamEnabled && cameras.videoInputs.length > 1
-
-                Text {
-                    text: "Camera"
-                    color: Theme.inkDim
-                    font.family: Theme.sans
-                    font.pixelSize: 12
-                }
-
-                DeviceCombo {
-                    Layout.fillWidth: true
-                    implicitHeight: 32
-                    textRole: "description"
-                    valueRole: "id"
-                    model: cameras.videoInputs
-                    currentIndex: {
-                        const inputs = cameras.videoInputs
-                        for (let i = 0; i < inputs.length; ++i) {
-                            if (inputs[i].id === backend.webcamDevice)
-                                return i
-                        }
-                        return 0
-                    }
-                    onActivated: backend.webcamDevice = String(currentValue)
-                }
-            }
         }
     }
 
@@ -1235,10 +1315,10 @@ ApplicationWindow {
             Text {
                 Layout.fillWidth: true
                 text: backend.qualityPreset === "crisp"
-                    ? "HEVC · 60 FPS · maximum detail"
+                    ? "60 FPS · maximum detail"
                     : backend.qualityPreset === "compact"
-                        ? "HEVC · 30 FPS · smaller files"
-                        : "H.264 · 60 FPS · broad compatibility"
+                        ? "30 FPS · smaller files"
+                        : "60 FPS · balanced size and detail"
                 color: Theme.inkDim
                 font.family: Theme.mono
                 font.pixelSize: 11
@@ -1282,6 +1362,85 @@ ApplicationWindow {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Copy when saved"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Put each new recording on the clipboard, ready to paste into a chat."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.copyOnStop
+                    onToggled: backend.copyOnStop = checked
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 9
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Instant replay"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Keeps the last seconds in memory to save on demand. Starting a recording turns it off."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.replayArmed
+                    enabled: backend.serviceAvailable && !root.live
+                    onToggled: {
+                        backend.setReplayArmed(checked)
+                        checked = Qt.binding(() => backend.replayArmed)
+                    }
+                }
+            }
+
+            Segmented {
+                Layout.fillWidth: true
+                implicitHeight: 32
+                options: [
+                    { value: "15", label: "15s" },
+                    { value: "30", label: "30s" },
+                    { value: "60", label: "60s" },
+                    { value: "120", label: "120s" }
+                ]
+                current: String(backend.replaySeconds)
+                onPicked: value => backend.replaySeconds = parseInt(value)
+            }
+
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }
 
             ColumnLayout {
@@ -1297,11 +1456,93 @@ ApplicationWindow {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "Bind `remcorderctl toggle` (or pause / stop) to a compositor shortcut to control recordings from anywhere."
+                    text: !backend.shortcutsAvailable
+                        ? "Bind `remcorderctl toggle` (or pause / stop) to a compositor shortcut to control recordings from anywhere."
+                        : backend.shortcutsBound
+                            ? "Work anywhere while Remcorder runs, also from the tray."
+                            : "Record, pause and save replays from anywhere. Your desktop asks which keys to use."
                     color: Theme.inkFaint
                     font.family: Theme.sans
                     font.pixelSize: 11
                     wrapMode: Text.WordWrap
+                }
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: backend.shortcutsAvailable && backend.shortcutsBound
+                spacing: 6
+
+                Repeater {
+                    model: backend.shortcutList
+
+                    RowLayout {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: modelData.description
+                            color: Theme.inkDim
+                            font.family: Theme.sans
+                            font.pixelSize: 12
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            text: modelData.trigger.length > 0 ? modelData.trigger : "Not set"
+                            color: modelData.trigger.length > 0 ? Theme.ink : Theme.inkFaint
+                            font.family: Theme.mono
+                            font.pixelSize: 11
+                        }
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: backend.shortcutsAvailable
+                spacing: 8
+
+                GhostButton {
+                    implicitHeight: 30
+                    text: backend.shortcutsBound ? "Change keys" : "Set up shortcuts"
+                    onClicked: backend.setUpShortcuts()
+                }
+                GhostButton {
+                    visible: backend.shortcutsBound
+                    implicitHeight: 30
+                    text: "Turn off"
+                    onClicked: backend.turnOffShortcuts()
+                }
+                Item { Layout.fillWidth: true }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Start at login"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        text: "Keep Remcorder in the tray so shortcuts always work."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.startAtLogin
+                    onToggled: backend.startAtLogin = checked
                 }
             }
         }

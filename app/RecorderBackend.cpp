@@ -1,6 +1,8 @@
 #include "RecorderBackend.h"
 
 #include "Branding.h"
+#include "ExportPresets.h"
+#include "RecordingFiles.h"
 
 #include <QAction>
 #include <QApplication>
@@ -23,13 +25,12 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QLocalSocket>
 #include <QMediaDevices>
 #include <QMenu>
+#include <QMimeData>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QRegularExpression>
-#include <QScopeGuard>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
@@ -73,6 +74,45 @@ QString blendFilter(const QString &strength, double frameRate)
 QString motionBlurFilter(const QString &strength, double frameRate)
 {
     return frameRateFilter(frameRate) + QLatin1Char(',') + blendFilter(strength, frameRate);
+}
+
+QStringList mediaInfoArguments(const QString &path)
+{
+    return {
+        QStringLiteral("-v"), QStringLiteral("error"),
+        QStringLiteral("-show_entries"), QStringLiteral("stream=codec_type,width,height"),
+        QStringLiteral("-of"), QStringLiteral("json"),
+        path,
+    };
+}
+
+QVariantMap mediaInfoMap(const ExportPresets::MediaInfo &info)
+{
+    return QVariantMap{
+        {QStringLiteral("width"), info.width},
+        {QStringLiteral("height"), info.height},
+        {QStringLiteral("audioStreams"), info.audioStreams},
+    };
+}
+
+ExportPresets::MediaInfo mediaInfoFromMap(const QVariantMap &map)
+{
+    ExportPresets::MediaInfo info;
+    info.width = map.value(QStringLiteral("width"), 0).toInt();
+    info.height = map.value(QStringLiteral("height"), 0).toInt();
+    info.audioStreams = map.value(QStringLiteral("audioStreams"), -1).toInt();
+    return info;
+}
+
+QString freeOutputPath(const QDir &directory, const QString &stem, const QString &suffix)
+{
+    QString candidate = directory.filePath(QStringLiteral("%1.%2").arg(stem, suffix));
+    int index = 2;
+    while (QFileInfo::exists(candidate)) {
+        candidate = directory.filePath(
+            QStringLiteral("%1-%2.%3").arg(stem).arg(index++).arg(suffix));
+    }
+    return candidate;
 }
 
 double probeFrameRate(const QString &path)
@@ -164,23 +204,60 @@ RecorderBackend::RecorderBackend(QObject *parent)
         && arguments.contains(QStringLiteral("--tray"))
         && trayAvailable();
 
+    m_shortcuts = new GlobalShortcuts(
+        QStringLiteral("remcorder"),
+        {{QStringLiteral("toggle-recording"), QStringLiteral("Start or stop recording"), QStringLiteral("LOGO+SHIFT+r")},
+         {QStringLiteral("toggle-pause"), QStringLiteral("Pause or resume recording"), QStringLiteral("LOGO+SHIFT+p")},
+         {QStringLiteral("save-replay"), QStringLiteral("Save instant replay"), QStringLiteral("LOGO+ALT+r")}},
+        this);
+    connect(m_shortcuts, &GlobalShortcuts::changed, this, &RecorderBackend::shortcutsChanged);
+    connect(m_shortcuts, &GlobalShortcuts::activated, this, &RecorderBackend::triggerShortcut);
+    connect(m_shortcuts, &GlobalShortcuts::failed, this, &RecorderBackend::setError);
+
+    m_muter = new RecordingMuter(this);
+    connect(m_muter, &RecordingMuter::muteStarted, this, &RecorderBackend::muteStateChanged);
+    connect(m_muter, &RecordingMuter::audioProbed, this, [this](const QString &path, bool hasAudio) {
+        if (m_audioTracks.value(path) == QVariant(hasAudio))
+            return;
+        m_audioTracks.insert(path, hasAudio);
+        emit audioTracksChanged();
+    });
+    connect(m_muter, &RecordingMuter::muteFinished, this, [this](const QString &path, const QString &error) {
+        emit muteStateChanged();
+        emit muteFinished(path, error);
+    });
+
     loadSettings();
     setupTray();
+    connect(this, &RecorderBackend::settingsChanged, this, &RecorderBackend::scheduleProfilePush);
     connect(this, &RecorderBackend::countdownChanged, this, &RecorderBackend::updateTray);
 
-    m_pollTimer = new QTimer(this);
-    m_pollTimer->setInterval(1000);
-    connect(m_pollTimer, &QTimer::timeout, this, &RecorderBackend::refreshState);
-    m_pollTimer->start();
+    m_clockTimer = new QTimer(this);
+    m_clockTimer->setInterval(250);
+    connect(m_clockTimer, &QTimer::timeout, this, &RecorderBackend::tickClock);
+
+    m_errorTimer = new QTimer(this);
+    m_errorTimer->setSingleShot(true);
+    m_errorTimer->setInterval(8000);
+    connect(m_errorTimer, &QTimer::timeout, this, [this] {
+        if (m_errorMessage != m_daemonError)
+            setError({});
+    });
+
+    m_daemon = new DaemonClient(socketPath(), this);
+    connect(m_daemon, &DaemonClient::stateReceived, this, &RecorderBackend::applyState);
+    connect(m_daemon, &DaemonClient::keysReceived, this, &RecorderBackend::applyKeystrokes);
+    connect(m_daemon, &DaemonClient::connectedChanged, this, &RecorderBackend::setServiceAvailable);
+    connect(m_daemon, &DaemonClient::attemptFailed, this, [this] {
+        if (m_serviceStartRequested)
+            return;
+        m_serviceStartRequested = true;
+        startService();
+    });
 
     QTimer::singleShot(0, this, [this] {
         refreshDevices();
-        QJsonObject response;
-        if (!request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false)) {
-            startService();
-        } else {
-            applyResponse(response);
-        }
+        m_daemon->start();
     });
 }
 
@@ -367,7 +444,7 @@ void RecorderBackend::setShowKeystrokes(bool value)
     saveSetting(QStringLiteral("showKeystrokes"), value);
     if (!value)
         clearKeystrokes();
-    syncKeystrokePolling();
+    syncKeystrokes();
     pushKeystrokeOptions();
     updateTray();
     emit settingsChanged();
@@ -594,16 +671,14 @@ void RecorderBackend::pushKeystrokeOptions()
 {
     if (!m_recording)
         return;
-    QJsonObject response;
     const QJsonObject options{
         {QStringLiteral("keystrokes"), m_showKeystrokes},
         {QStringLiteral("keystroke_hold"), m_keystrokeHoldSeconds},
     };
-    if (request({
-            {QStringLiteral("action"), QStringLiteral("keystrokes")},
-            {QStringLiteral("options"), options},
-        }, &response, false))
-        applyResponse(response);
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("keystrokes")},
+        {QStringLiteral("options"), options},
+    }, 1500);
 }
 
 void RecorderBackend::setKeystrokeHoldSeconds(double value)
@@ -617,32 +692,27 @@ void RecorderBackend::setKeystrokeHoldSeconds(double value)
     emit settingsChanged();
 }
 
-QString RecorderBackend::keystrokePath() const
+void RecorderBackend::syncKeystrokes()
 {
-    return QFileInfo(socketPath()).dir().filePath(QStringLiteral("keys.json"));
-}
-
-void RecorderBackend::syncKeystrokePolling()
-{
-    const bool wanted = m_recording && m_showKeystrokes;
-    if (!wanted) {
-        if (m_keystrokeTimer)
-            m_keystrokeTimer->stop();
-        clearKeystrokes();
+    if (m_recording && m_showKeystrokes) {
+        processKeystrokes();
         return;
     }
-    if (!m_keystrokeTimer) {
-        m_keystrokeTimer = new QTimer(this);
-        m_keystrokeTimer->setInterval(50);
-        connect(m_keystrokeTimer, &QTimer::timeout, this, &RecorderBackend::pollKeystrokes);
-    }
-    if (!m_keystrokeTimer->isActive())
-        m_keystrokeTimer->start();
+    if (m_keystrokeFadeTimer)
+        m_keystrokeFadeTimer->stop();
+    clearKeystrokes();
+}
+
+void RecorderBackend::applyKeystrokes(const QJsonObject &snapshot)
+{
+    m_keystrokeSnapshot = snapshot;
+    if (m_recording && m_showKeystrokes)
+        processKeystrokes();
 }
 
 void RecorderBackend::clearKeystrokes()
 {
-    m_keystrokeRaw.clear();
+    m_keystrokeProcessed = {};
     m_keystrokeCutoffId = 0;
     const bool hadContent = !m_keystrokeTokens.isEmpty() || m_keystrokesVisible;
     m_keystrokeTokens.clear();
@@ -651,17 +721,12 @@ void RecorderBackend::clearKeystrokes()
         emit keystrokesChanged();
 }
 
-void RecorderBackend::pollKeystrokes()
+void RecorderBackend::processKeystrokes()
 {
-    QFile file(keystrokePath());
-    QByteArray raw;
-    if (file.open(QIODevice::ReadOnly))
-        raw = file.readAll();
-
     bool changed = false;
-    if (raw != m_keystrokeRaw) {
-        m_keystrokeRaw = raw;
-        const QJsonObject snapshot = QJsonDocument::fromJson(raw).object();
+    if (m_keystrokeSnapshot != m_keystrokeProcessed) {
+        m_keystrokeProcessed = m_keystrokeSnapshot;
+        const QJsonObject &snapshot = m_keystrokeSnapshot;
         QVariantList tokens;
         for (const QJsonValue &entry : snapshot.value(QStringLiteral("tokens")).toArray()) {
             const QJsonObject token = entry.toObject();
@@ -706,6 +771,15 @@ void RecorderBackend::pollKeystrokes()
         m_keystrokeTokens.clear();
         changed = true;
     }
+    if (m_keystrokesVisible) {
+        if (!m_keystrokeFadeTimer) {
+            m_keystrokeFadeTimer = new QTimer(this);
+            m_keystrokeFadeTimer->setSingleShot(true);
+            connect(m_keystrokeFadeTimer, &QTimer::timeout, this, &RecorderBackend::processKeystrokes);
+        }
+        const qint64 remaining = m_keystrokeUpdatedMs + m_keystrokeHoldMs - QDateTime::currentMSecsSinceEpoch();
+        m_keystrokeFadeTimer->start(int(qBound(qint64(0), remaining, qint64(m_keystrokeHoldMs))) + 20);
+    }
     if (changed)
         emit keystrokesChanged();
 }
@@ -742,96 +816,89 @@ void RecorderBackend::startRecording()
         if (prepareCaptureSelection())
             return;
     }
-    beginCountdown();
+    beginRecording();
 }
 
-void RecorderBackend::beginCountdown()
+void RecorderBackend::syncCountdown(qint64 remainingMilliseconds)
 {
-    if (m_startDelaySeconds <= 0 || m_recording) {
-        beginRecording();
+    if (remainingMilliseconds <= 0) {
+        if (m_countdownTimer)
+            m_countdownTimer->stop();
+        if (m_countdownRemaining != 0) {
+            m_countdownRemaining = 0;
+            emit countdownChanged();
+        }
         return;
     }
-
     if (!m_countdownTimer) {
         m_countdownTimer = new QTimer(this);
-        m_countdownTimer->setInterval(1000);
-        connect(m_countdownTimer, &QTimer::timeout, this, [this] {
-            --m_countdownRemaining;
-            emit countdownChanged();
-            if (m_countdownRemaining > 0) {
-                playCountdownTick(m_countdownRemaining == 1);
-                return;
-            }
-            m_countdownTimer->stop();
-            beginRecording();
-        });
+        m_countdownTimer->setInterval(100);
+        connect(m_countdownTimer, &QTimer::timeout, this, &RecorderBackend::updateCountdown);
     }
-    m_countdownRemaining = m_startDelaySeconds;
-    emit countdownChanged();
-    playCountdownTick(m_countdownRemaining == 1);
+    m_countdownEndsAt = QDateTime::currentMSecsSinceEpoch() + remainingMilliseconds;
     m_countdownTimer->start();
+    updateCountdown();
+}
+
+void RecorderBackend::updateCountdown()
+{
+    const qint64 left = m_countdownEndsAt - QDateTime::currentMSecsSinceEpoch();
+    const int remaining = left > 0 ? int((left + 999) / 1000) : 0;
+    if (remaining == 0)
+        m_countdownTimer->stop();
+    if (remaining == m_countdownRemaining)
+        return;
+    m_countdownRemaining = remaining;
+    emit countdownChanged();
+    if (remaining > 0)
+        playCountdownTick(remaining == 1);
 }
 
 bool RecorderBackend::prepareCaptureSelection()
 {
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("prepare-selection")}}, &response, true, 4000)) {
-        m_startAfterSelection = false;
-        return false;
-    }
     m_startAfterSelection = true;
-    applyResponse(response);
-    if (!m_choosingSource) {
-        m_startAfterSelection = false;
-        return false;
-    }
-    setPollInterval(200);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("prepare-selection")}}, 4000,
+                [this](const DaemonReply &reply) {
+                    if (!m_startAfterSelection)
+                        return;
+                    const bool selecting = reply.state.value(QStringLiteral("selecting")).toBool();
+                    if (reply.ok && selecting)
+                        return;
+                    m_startAfterSelection = false;
+                    beginRecording();
+                });
     return true;
 }
 
 void RecorderBackend::abandonCaptureSelection()
 {
     m_startAfterSelection = false;
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("cancel-selection")}}, &response, true, 4000))
-        applyResponse(response);
-}
-
-void RecorderBackend::setPollInterval(int milliseconds)
-{
-    if (m_pollTimer && m_pollTimer->interval() != milliseconds)
-        m_pollTimer->setInterval(milliseconds);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("cancel-selection")}}, 4000);
 }
 
 void RecorderBackend::cancelCountdown()
 {
-    if (m_countdownTimer)
-        m_countdownTimer->stop();
     if (m_countdownRemaining == 0)
         return;
-    m_countdownRemaining = 0;
-    emit countdownChanged();
+    sendCommand({{QStringLiteral("action"), QStringLiteral("stop")}}, 1500);
 }
 
-void RecorderBackend::beginRecording()
+QJsonObject RecorderBackend::recordingOptions() const
 {
-    if (m_desktopAudioEnabled || m_microphoneEnabled)
-        refreshDevices();
-
     QStringList audio;
     if (m_desktopAudioEnabled)
         audio << m_outputDevice;
     if (m_microphoneEnabled)
         audio << m_inputDevice;
 
-    QString codec = QStringLiteral("h264");
+    QString codec = QStringLiteral("vp9");
     QString quality = QStringLiteral("very_high");
     int fps = 60;
     if (m_qualityPreset == QStringLiteral("crisp")) {
-        codec = QStringLiteral("hevc");
+        codec = QStringLiteral("vp9");
         quality = QStringLiteral("ultra");
     } else if (m_qualityPreset == QStringLiteral("compact")) {
-        codec = QStringLiteral("hevc");
+        codec = QStringLiteral("vp9");
         quality = QStringLiteral("high");
         fps = 30;
     }
@@ -846,19 +913,66 @@ void RecorderBackend::beginRecording()
         {QStringLiteral("cursor"), m_captureCursor},
         {QStringLiteral("keystrokes"), m_showKeystrokes},
         {QStringLiteral("keystroke_hold"), m_keystrokeHoldSeconds},
+        {QStringLiteral("start_delay"), double(m_startDelaySeconds)},
+        {QStringLiteral("replay_seconds"), m_replaySeconds},
     };
     if (m_captureSource == QStringLiteral("region"))
         options.insert(QStringLiteral("region"), m_captureRegion);
+    return options;
+}
+
+void RecorderBackend::scheduleProfilePush()
+{
+    if (!m_profileTimer) {
+        m_profileTimer = new QTimer(this);
+        m_profileTimer->setSingleShot(true);
+        m_profileTimer->setInterval(400);
+        connect(m_profileTimer, &QTimer::timeout, this, &RecorderBackend::pushProfile);
+    }
+    m_profileTimer->start();
+}
+
+void RecorderBackend::pushProfile()
+{
+    if (!m_serviceAvailable)
+        return;
+    QJsonObject profile = recordingOptions();
+    if (m_captureSource == QStringLiteral("region") && m_captureRegion.isEmpty()) {
+        profile.remove(QStringLiteral("capture"));
+        profile.remove(QStringLiteral("region"));
+    }
+    if (profile == m_pushedProfile)
+        return;
+    if (m_profilePushInFlight) {
+        scheduleProfilePush();
+        return;
+    }
+    m_profilePushInFlight = true;
+    m_daemon->send({
+        {QStringLiteral("action"), QStringLiteral("configure")},
+        {QStringLiteral("options"), profile},
+    }, [this, profile](const DaemonReply &reply) {
+        m_profilePushInFlight = false;
+        if (reply.delivered)
+            m_pushedProfile = profile;
+        else if (m_serviceAvailable)
+            scheduleProfilePush();
+    });
+}
+
+void RecorderBackend::beginRecording()
+{
+    if (m_desktopAudioEnabled || m_microphoneEnabled)
+        refreshDevices();
+
+    QJsonObject options = recordingOptions();
     if (m_captureSource == QStringLiteral("portal"))
         options.insert(QStringLiteral("restore_portal_session"), m_selectionReady);
-    QJsonObject response;
-    m_activeCodec = codec;
-    if (request({
-            {QStringLiteral("action"), QStringLiteral("start")},
-            {QStringLiteral("options"), options},
-        }, &response, true)) {
-        applyResponse(response);
-    }
+    m_activeCodec = options.value(QStringLiteral("codec")).toString();
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("start")},
+        {QStringLiteral("options"), options},
+    }, 3000);
 }
 
 void RecorderBackend::stopRecording()
@@ -867,9 +981,7 @@ void RecorderBackend::stopRecording()
         cancelCountdown();
         return;
     }
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("stop")}}, &response, true, 13000))
-        applyResponse(response);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("stop")}}, 13000);
 }
 
 void RecorderBackend::discardRecording()
@@ -878,33 +990,83 @@ void RecorderBackend::discardRecording()
         cancelCountdown();
         return;
     }
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("discard")}}, &response, true, 13000))
+    if (!m_recording)
         return;
-    const bool wasRecording = m_recording;
-    applyResponse(response);
-    if (wasRecording && !m_recording) {
-        playDiscardCue();
-        m_lastNotificationPath.clear();
-        if (m_tray)
-            m_tray->showMessage(QStringLiteral("Recording discarded"),
-                                QStringLiteral("Nothing was saved."),
-                                QSystemTrayIcon::Information, 4000);
-    }
+    sendCommand({{QStringLiteral("action"), QStringLiteral("discard")}}, 13000,
+                [this](const DaemonReply &reply) {
+                    if (!reply.ok || reply.state.value(QStringLiteral("recording")).toBool())
+                        return;
+                    playDiscardCue();
+                    m_lastNotificationPath.clear();
+                    if (m_tray)
+                        m_tray->showMessage(QStringLiteral("Recording discarded"),
+                                            QStringLiteral("Nothing was saved."),
+                                            QSystemTrayIcon::Information, 4000);
+                });
 }
 
 void RecorderBackend::togglePause()
 {
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("toggle-pause")}}, &response, true))
-        applyResponse(response);
+    sendCommand({{QStringLiteral("action"), QStringLiteral("toggle-pause")}}, 1500);
 }
 
-void RecorderBackend::refreshState()
+void RecorderBackend::setReplaySeconds(int value)
 {
-    QJsonObject response;
-    if (request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false))
-        applyResponse(response);
+    const int clean = value <= 15 ? 15 : value <= 30 ? 30 : value <= 60 ? 60 : 120;
+    if (clean == m_replaySeconds)
+        return;
+    m_replaySeconds = clean;
+    saveSetting(QStringLiteral("replaySeconds"), clean);
+    emit settingsChanged();
+    updateTray();
+    if (!m_replayArmed)
+        return;
+    m_replayRestartPending = true;
+    sendCommand({{QStringLiteral("action"), QStringLiteral("replay-stop")}}, 13000,
+                [this](const DaemonReply &reply) {
+                    const bool restart = std::exchange(m_replayRestartPending, false);
+                    if (!reply.ok || !restart)
+                        return;
+                    applyState(reply.state);
+                    setReplayArmed(true);
+                });
+}
+
+void RecorderBackend::setReplayArmed(bool armed)
+{
+    if (!armed) {
+        m_replayRestartPending = false;
+        if (m_replayArmed)
+            sendCommand({{QStringLiteral("action"), QStringLiteral("replay-stop")}}, 13000);
+        return;
+    }
+    if (m_replayArmed || m_recording || m_countdownRemaining > 0)
+        return;
+    if (m_captureSource == QStringLiteral("region") && m_captureRegion.isEmpty()) {
+        setError(QStringLiteral("Drag a region to capture before turning on instant replay."));
+        updateTray();
+        return;
+    }
+    if (m_desktopAudioEnabled || m_microphoneEnabled)
+        refreshDevices();
+    QJsonObject options = recordingOptions();
+    if (m_captureSource == QStringLiteral("portal"))
+        options.insert(QStringLiteral("restore_portal_session"), m_selectionReady);
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("replay-start")},
+        {QStringLiteral("options"), options},
+    }, 3000, [this](const DaemonReply &) { updateTray(); });
+}
+
+void RecorderBackend::saveReplay()
+{
+    if (!m_replayArmed) {
+        setError(QStringLiteral("Turn on instant replay first."));
+        return;
+    }
+    if (m_replaySaving)
+        return;
+    sendCommand({{QStringLiteral("action"), QStringLiteral("save-replay")}}, 13000);
 }
 
 void RecorderBackend::refreshDevices()
@@ -931,20 +1093,88 @@ void RecorderBackend::refreshDevices()
     emit settingsChanged();
 }
 
+void RecorderBackend::setUpShortcuts()
+{
+    saveSetting(QStringLiteral("globalShortcuts"), true);
+    if (m_shortcuts->bound())
+        m_shortcuts->configure();
+    else
+        m_shortcuts->enable();
+}
+
+void RecorderBackend::turnOffShortcuts()
+{
+    saveSetting(QStringLiteral("globalShortcuts"), false);
+    m_shortcuts->disable();
+}
+
+void RecorderBackend::triggerShortcut(const QString &id)
+{
+    if (id == QStringLiteral("toggle-recording")) {
+        if (m_recording || m_countdownRemaining > 0)
+            stopRecording();
+        else
+            startRecording();
+    } else if (id == QStringLiteral("toggle-pause") && m_recording) {
+        togglePause();
+    } else if (id == QStringLiteral("save-replay")) {
+        saveReplay();
+    }
+}
+
+QString RecorderBackend::autostartPath() const
+{
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+        + QStringLiteral("/autostart/remcorder-tray.desktop");
+}
+
+bool RecorderBackend::startAtLogin() const
+{
+    return QFileInfo::exists(autostartPath());
+}
+
+void RecorderBackend::setStartAtLogin(bool value)
+{
+    if (value == startAtLogin())
+        return;
+    const QString path = autostartPath();
+    if (value) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            setError(QStringLiteral("Could not write %1.").arg(path));
+            return;
+        }
+        const QString entry = QStringLiteral("[Desktop Entry]\n"
+                                             "Type=Application\n"
+                                             "Name=Remcorder (tray)\n"
+                                             "GenericName=Screen Recorder\n"
+                                             "Comment=Keep Remcorder in the system tray, ready to record\n"
+                                             "Exec=\"%1\" --tray\n"
+                                             "Icon=remcorder\n"
+                                             "Terminal=false\n"
+                                             "Categories=AudioVideo;Recorder;\n"
+                                             "NoDisplay=true\n"
+                                             "X-GNOME-Autostart-enabled=true\n")
+                                  .arg(QCoreApplication::applicationFilePath());
+        file.write(entry.toUtf8());
+    } else if (!QFile::remove(path)) {
+        setError(QStringLiteral("Could not remove %1.").arg(path));
+        return;
+    }
+    emit startAtLoginChanged();
+}
+
 void RecorderBackend::startService()
 {
     setError(QStringLiteral("Starting the recorder service…"));
     QProcess::startDetached(QStringLiteral("systemctl"),
                             {QStringLiteral("--user"), QStringLiteral("start"),
                              QStringLiteral("remcorder.service")});
-    QTimer::singleShot(900, this, [this] {
-        QJsonObject response;
-        if (request({{QStringLiteral("action"), QStringLiteral("status")}}, &response, false)) {
-            applyResponse(response);
-            setError({});
-        } else {
+    m_daemon->reconnect();
+    QTimer::singleShot(4000, this, [this] {
+        if (!m_serviceAvailable)
             setError(QStringLiteral("The recorder service is unavailable. Install it with “make install”, then try again."));
-        }
     });
 }
 
@@ -1000,8 +1230,16 @@ void RecorderBackend::exportTrim(const QString &source,
                                  double endSeconds,
                                  bool motionBlur,
                                  const QString &motionBlurStrength,
-                                 double volume)
+                                 double volume,
+                                 const QString &format,
+                                 int gifWidth,
+                                 int gifFps,
+                                 int sizeLimitMegabytes)
 {
+    if (!ExportPresets::isKnownFormat(format)) {
+        setError(QStringLiteral("Unsupported export format: %1").arg(format));
+        return;
+    }
     if (m_recording || m_processingTrim) {
         setError(QStringLiteral("Wait for the current recording or post-processing task to finish."));
         return;
@@ -1021,73 +1259,229 @@ void RecorderBackend::exportTrim(const QString &source,
         return;
     }
 
-    m_trimOutputFile = trimOutputPath(source, motionBlur);
+    const double selectedDuration = endSeconds - startSeconds;
+    const double gain = qBound(0.0, volume, 1.0);
+    const bool keepAudio = gain > 0.001;
+    const int audioKbps = format == ExportPresets::kSizeLimit
+        ? ExportPresets::sizeLimitAudioKbps(keepAudio, mediaInfo(source).audioStreams)
+        : 0;
+    const int videoKbps = format == ExportPresets::kSizeLimit
+        ? ExportPresets::sizeLimitVideoKbps(selectedDuration, sizeLimitMegabytes, audioKbps)
+        : 0;
+    if (format == ExportPresets::kSizeLimit && videoKbps <= 0) {
+        setError(QStringLiteral("This range is too long to fit under %1 MB. "
+                                "Choose a shorter range or a larger limit.")
+                     .arg(sizeLimitMegabytes));
+        return;
+    }
+
+    std::unique_ptr<QTemporaryDir> passDirectory;
+    if (format == ExportPresets::kSizeLimit) {
+        passDirectory = std::make_unique<QTemporaryDir>();
+        if (!passDirectory->isValid()) {
+            setError(QStringLiteral("Could not create a temporary folder for the two-pass encode."));
+            return;
+        }
+    }
+
+    m_trimOutputFile = trimOutputPath(source, format, motionBlur, sizeLimitMegabytes);
+    m_trimOutputStem = ExportPresets::outputStem(
+        QFileInfo(source).completeBaseName(), format, motionBlur, sizeLimitMegabytes);
     const QFileInfo outputInfo(m_trimOutputFile);
     QDir().mkpath(outputInfo.absolutePath());
     m_trimTemporaryFile = outputInfo.dir().filePath(
-        QStringLiteral(".%1.partial.mp4").arg(outputInfo.completeBaseName()));
+        QStringLiteral(".%1.partial.%2")
+            .arg(outputInfo.completeBaseName(), ExportPresets::outputSuffix(format)));
     QFile::remove(m_trimTemporaryFile);
 
-    QString encoder;
-    const QStringList encoderOptions = videoEncoderOptions(&encoder);
-    const double selectedDuration = endSeconds - startSeconds;
-    QStringList arguments{
-        QStringLiteral("-hide_banner"),
-        QStringLiteral("-loglevel"), QStringLiteral("error"),
-        QStringLiteral("-nostdin"),
-        QStringLiteral("-y"),
-        QStringLiteral("-ss"), QString::number(startSeconds, 'f', 3),
-        QStringLiteral("-i"), source,
-        QStringLiteral("-t"), QString::number(selectedDuration, 'f', 3),
-    };
-    const double gain = qBound(0.0, volume, 1.0);
-    const bool keepAudio = gain > 0.001;
-    if (motionBlur)
-        arguments.append({QStringLiteral("-vf"),
-                          motionBlurFilter(motionBlurStrength, probeFrameRate(source))});
-    arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
-    if (keepAudio)
-        arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
-    arguments.append({QStringLiteral("-c:v"), encoder});
-    arguments.append(encoderOptions);
-    if (!keepAudio) {
-        arguments.append(QStringLiteral("-an"));
+    const ExportPresets::ExportRange range{source, startSeconds, selectedDuration};
+    const QString prefilter = motionBlur
+        ? motionBlurFilter(motionBlurStrength, probeFrameRate(source))
+        : QString();
+    m_trimPasses.clear();
+    if (format == ExportPresets::kGif) {
+        m_trimPasses.append(ExportPresets::gifArguments({
+            range,
+            prefilter,
+            qMax(0, gifWidth),
+            gifFps,
+            m_trimTemporaryFile,
+        }));
+    } else if (format == ExportPresets::kSizeLimit) {
+        const ExportPresets::SizeLimitPlan plan{
+            range,
+            prefilter,
+            videoKbps,
+            audioKbps > 0 ? ExportPresets::kSizeLimitAudioKbps : 0,
+            gain,
+            passDirectory->filePath(QStringLiteral("pass")),
+            m_trimTemporaryFile,
+        };
+        m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 1));
+        m_trimPasses.append(ExportPresets::sizeLimitPassArguments(plan, 2));
     } else {
-        if (gain < 0.999)
-            arguments.append({QStringLiteral("-af"),
-                              QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
+        QString encoder;
+        const QStringList encoderOptions = videoEncoderOptions(&encoder);
+        QStringList arguments{
+            QStringLiteral("-hide_banner"),
+            QStringLiteral("-loglevel"), QStringLiteral("error"),
+            QStringLiteral("-nostdin"),
+            QStringLiteral("-y"),
+            QStringLiteral("-ss"), QString::number(startSeconds, 'f', 3),
+            QStringLiteral("-i"), source,
+            QStringLiteral("-t"), QString::number(selectedDuration, 'f', 3),
+        };
+        if (motionBlur)
+            arguments.append({QStringLiteral("-vf"), prefilter});
+        arguments.append({QStringLiteral("-map"), QStringLiteral("0:v:0")});
+        if (keepAudio)
+            arguments.append({QStringLiteral("-map"), QStringLiteral("0:a?")});
+        arguments.append({QStringLiteral("-c:v"), encoder});
+        arguments.append(encoderOptions);
+        if (!keepAudio) {
+            arguments.append(QStringLiteral("-an"));
+        } else {
+            if (gain < 0.999)
+                arguments.append({QStringLiteral("-af"),
+                                  QStringLiteral("volume=%1").arg(gain, 0, 'f', 3)});
+            arguments.append({
+                QStringLiteral("-c:a"), QStringLiteral("aac"),
+                QStringLiteral("-b:a"), QStringLiteral("192k"),
+            });
+        }
         arguments.append({
-            QStringLiteral("-c:a"), QStringLiteral("aac"),
-            QStringLiteral("-b:a"), QStringLiteral("192k"),
+            QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+            QStringLiteral("-progress"), QStringLiteral("pipe:1"),
+            QStringLiteral("-nostats"),
+            m_trimTemporaryFile,
         });
+        m_trimPasses.append(arguments);
     }
-    arguments.append({
-        QStringLiteral("-movflags"), QStringLiteral("+faststart"),
-        QStringLiteral("-progress"), QStringLiteral("pipe:1"),
-        QStringLiteral("-nostats"),
-        m_trimTemporaryFile,
-    });
 
+    m_trimFfmpeg = ffmpeg;
+    m_trimPassIndex = 0;
+    m_trimPassDirectory = std::move(passDirectory);
     m_trimDurationMilliseconds = qMax<qint64>(
         250, static_cast<qint64>(selectedDuration * 1000.0));
     m_trimProgress = 0;
-    m_trimProgressBuffer.clear();
     m_processingTrim = true;
+    startTrimPass();
+    emit trimStateChanged();
+    updateTray();
+}
+
+void RecorderBackend::startTrimPass()
+{
+    m_trimProgressBuffer.clear();
     m_trimProcess = new QProcess(this);
     m_trimProcess->setProcessChannelMode(QProcess::SeparateChannels);
     connect(m_trimProcess, &QProcess::readyReadStandardOutput,
             this, &RecorderBackend::updateTrimProgress);
     connect(m_trimProcess, &QProcess::finished,
             this, &RecorderBackend::finishTrim);
-    m_trimProcess->start(ffmpeg, arguments);
+    m_trimProcess->start(m_trimFfmpeg, m_trimPasses.at(m_trimPassIndex));
     if (!m_trimProcess->waitForStarted(1500)) {
         setError(QStringLiteral("Trim export could not start. The source recording is unchanged."));
         m_trimProcess->deleteLater();
         m_trimProcess = nullptr;
+        m_trimPasses.clear();
+        m_trimPassDirectory.reset();
+        QFile::remove(m_trimTemporaryFile);
         m_processingTrim = false;
     }
-    emit trimStateChanged();
-    updateTray();
+}
+
+QVariantMap RecorderBackend::exportEstimate(const QString &source,
+                                            double sourceSeconds,
+                                            double startSeconds,
+                                            double endSeconds,
+                                            const QString &format,
+                                            int gifWidth,
+                                            int gifFps,
+                                            int sizeLimitMegabytes,
+                                            bool keepAudio,
+                                            const QVariantMap &media) const
+{
+    const double selected = qMax(0.0, endSeconds - startSeconds);
+    const QFileInfo info(source);
+    const qint64 plainBytes = ExportPresets::videoEstimateBytes(
+        info.exists() ? info.size() : 0, sourceSeconds, selected);
+    qint64 bytes = plainBytes;
+    bool fits = true;
+    const ExportPresets::MediaInfo probed = mediaInfoFromMap(media);
+    if (format == ExportPresets::kGif) {
+        bytes = ExportPresets::gifEstimateBytes(probed.width, probed.height, gifWidth, gifFps, selected);
+    } else if (format == ExportPresets::kSizeLimit) {
+        const int audioKbps = ExportPresets::sizeLimitAudioKbps(keepAudio, probed.audioStreams);
+        const int videoKbps = ExportPresets::sizeLimitVideoKbps(selected, sizeLimitMegabytes, audioKbps);
+        fits = videoKbps > 0;
+        bytes = ExportPresets::bitrateEstimateBytes(selected, videoKbps + audioKbps);
+    }
+    return QVariantMap{
+        {QStringLiteral("bytes"), bytes},
+        {QStringLiteral("label"), bytes > 0 ? formatBytes(bytes) : QString()},
+        {QStringLiteral("fits"), fits},
+    };
+}
+
+void RecorderBackend::probeMedia(const QString &path)
+{
+    if (m_mediaProbeProcess) {
+        m_mediaProbeProcess->disconnect(this);
+        m_mediaProbeProcess->kill();
+        m_mediaProbeProcess->deleteLater();
+        m_mediaProbeProcess = nullptr;
+    }
+    const QFileInfo info(path);
+    if (m_mediaInfoCache.contains(path)) {
+        const CachedMediaInfo &cached = m_mediaInfoCache[path];
+        if (cached.size == info.size() && cached.modified == info.lastModified()) {
+            emit mediaInfoReady(path, mediaInfoMap(cached.info));
+            return;
+        }
+    }
+    const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (ffprobe.isEmpty() || !info.exists()) {
+        emit mediaInfoReady(path, mediaInfoMap({}));
+        return;
+    }
+
+    auto *probe = new QProcess(this);
+    m_mediaProbeProcess = probe;
+    const qint64 size = info.size();
+    const QDateTime modified = info.lastModified();
+    connect(probe, &QProcess::finished, this,
+            [this, probe, path, size, modified](int exitCode, QProcess::ExitStatus status) {
+        if (m_mediaProbeProcess == probe)
+            m_mediaProbeProcess = nullptr;
+        probe->deleteLater();
+        const ExportPresets::MediaInfo parsed = status == QProcess::NormalExit && exitCode == 0
+            ? ExportPresets::parseMediaInfo(probe->readAllStandardOutput())
+            : ExportPresets::MediaInfo{};
+        m_mediaInfoCache.insert(path, {size, modified, parsed});
+        emit mediaInfoReady(path, mediaInfoMap(parsed));
+    });
+    probe->start(ffprobe, mediaInfoArguments(path));
+}
+
+ExportPresets::MediaInfo RecorderBackend::mediaInfo(const QString &path)
+{
+    const QFileInfo info(path);
+    if (m_mediaInfoCache.contains(path)) {
+        const CachedMediaInfo &cached = m_mediaInfoCache[path];
+        if (cached.size == info.size() && cached.modified == info.lastModified())
+            return cached.info;
+    }
+    const QString ffprobe = QStandardPaths::findExecutable(QStringLiteral("ffprobe"));
+    if (ffprobe.isEmpty())
+        return {};
+    QProcess probe;
+    probe.start(ffprobe, mediaInfoArguments(path));
+    if (!probe.waitForFinished(3000) || probe.exitCode() != 0)
+        return {};
+    const ExportPresets::MediaInfo parsed = ExportPresets::parseMediaInfo(probe.readAllStandardOutput());
+    m_mediaInfoCache.insert(path, {info.size(), info.lastModified(), parsed});
+    return parsed;
 }
 
 void RecorderBackend::loadWaveform(const QString &path)
@@ -1281,11 +1675,49 @@ void RecorderBackend::openLastTrimmedRecording()
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_lastTrimmedOutputFile));
 }
 
-void RecorderBackend::copyLastOutputPath()
+void RecorderBackend::copyRecording(const QString &path)
 {
-    if (m_lastOutputFile.isEmpty())
+    if (path.isEmpty())
         return;
-    QGuiApplication::clipboard()->setText(m_lastOutputFile);
+    if (!QFileInfo::exists(path)) {
+        setError(QStringLiteral("%1 no longer exists, so nothing was copied.").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    QGuiApplication::clipboard()->setMimeData(recordingMimeData(path));
+    emit recordingCopied(path);
+}
+
+void RecorderBackend::copyLastRecording()
+{
+    copyRecording(m_lastOutputFile);
+}
+
+void RecorderBackend::setCopyOnStop(bool value)
+{
+    if (value == m_copyOnStop)
+        return;
+    m_copyOnStop = value;
+    saveSetting(QStringLiteral("copyOnStop"), value);
+    emit settingsChanged();
+}
+
+QStringList RecorderBackend::mutingRecordings() const
+{
+    return m_muter->mutingPaths();
+}
+
+void RecorderBackend::probeAudio(const QString &path)
+{
+    m_muter->probeAudio(path);
+}
+
+void RecorderBackend::muteRecording(const QString &path)
+{
+    if (!path.isEmpty() && path == m_renamingRecording) {
+        emit muteFinished(path, QStringLiteral("Wait for the rename to finish before removing the audio."));
+        return;
+    }
+    m_muter->mute(path);
 }
 
 void RecorderBackend::openRecentRecording(const QString &path)
@@ -1330,24 +1762,34 @@ QString RecorderBackend::renameLastRecording(const QString &name)
         return QStringLiteral("Give the recording a name.");
     if (trimmed.contains(QLatin1Char('/')))
         return QStringLiteral("Use a plain file name without slashes.");
+    if (m_muter->muting(m_lastOutputFile))
+        return QStringLiteral("Wait for the audio to be removed before renaming.");
     const QString previous = m_lastOutputFile;
-    QJsonObject response;
-    if (!request({{QStringLiteral("action"), QStringLiteral("rename")},
-                  {QStringLiteral("path"), trimmed}},
-                 &response, true))
-        return m_errorMessage.isEmpty() ? QStringLiteral("The recording could not be renamed.") : m_errorMessage;
-    applyResponse(response);
-    if (m_lastOutputFile == previous)
-        return {};
-    if (m_lastNotificationPath == previous)
-        m_lastNotificationPath = m_lastOutputFile;
-    const int recentIndex = m_recentRecordings.indexOf(QVariant(previous));
-    if (recentIndex >= 0) {
-        m_recentRecordings[recentIndex] = m_lastOutputFile;
-        saveSetting(QStringLiteral("recentRecordings"), m_recentRecordings);
-        emit recentRecordingsChanged();
-        updateRecentMenu();
-    }
+    m_renamingRecording = previous;
+    sendCommand({{QStringLiteral("action"), QStringLiteral("rename")},
+                 {QStringLiteral("path"), trimmed}},
+                1500,
+                [this, previous](const DaemonReply &reply) {
+                    if (m_renamingRecording == previous)
+                        m_renamingRecording.clear();
+                    if (!reply.ok) {
+                        emit renameFinished(reply.error);
+                        return;
+                    }
+                    const QString renamed = reply.state.value(QStringLiteral("last_output_file")).toString();
+                    if (!renamed.isEmpty() && renamed != previous) {
+                        if (m_lastNotificationPath == previous)
+                            m_lastNotificationPath = renamed;
+                        const int recentIndex = m_recentRecordings.indexOf(QVariant(previous));
+                        if (recentIndex >= 0) {
+                            m_recentRecordings[recentIndex] = renamed;
+                            saveSetting(QStringLiteral("recentRecordings"), m_recentRecordings);
+                            emit recentRecordingsChanged();
+                            updateRecentMenu();
+                        }
+                    }
+                    emit renameFinished({});
+                });
     return {};
 }
 
@@ -1391,70 +1833,26 @@ QString RecorderBackend::formatDuration(qint64 seconds) const
         .arg(remaining, 2, 10, QLatin1Char('0'));
 }
 
-bool RecorderBackend::request(const QJsonObject &payload,
-                              QJsonObject *response,
-                              bool showTransportError,
-                              int timeoutMilliseconds)
+void RecorderBackend::sendCommand(const QJsonObject &payload,
+                                  int timeoutMilliseconds,
+                                  DaemonClient::Callback done)
 {
-    if (m_requestInFlight)
-        return false;
-    m_requestInFlight = true;
-    const auto release = qScopeGuard([this] { m_requestInFlight = false; });
-
-    QLocalSocket socket;
-    socket.connectToServer(socketPath(), QIODevice::ReadWrite);
-    if (!socket.waitForConnected(250)) {
-        setServiceAvailable(false);
-        if (showTransportError)
-            setError(QStringLiteral("The recorder service is not running."));
-        return false;
-    }
-
-    QByteArray message = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    message.append('\n');
-    socket.write(message);
-    if (!socket.waitForBytesWritten(250)) {
-        if (showTransportError)
-            setError(QStringLiteral("Could not send the command to the recorder."));
-        return false;
-    }
-
-    QElapsedTimer budget;
-    budget.start();
-    QByteArray data;
-    while (!data.contains('\n')) {
-        const int remaining = timeoutMilliseconds - static_cast<int>(budget.elapsed());
-        if (remaining <= 0)
-            break;
-        if (!socket.waitForReadyRead(qMin(remaining, 200))) {
-            if (socket.state() != QLocalSocket::ConnectedState)
-                break;
-            continue;
+    m_daemon->send(payload, [this, done](const DaemonReply &reply) {
+        if (reply.delivered && !m_daemon->connected())
+            applyState(reply.state);
+        if (reply.ok) {
+            if (m_errorMessage != m_daemonError && m_serviceAvailable)
+                setError({});
+        } else {
+            setError(reply.error);
         }
-        data += socket.readAll();
-    }
-    const QJsonDocument document = QJsonDocument::fromJson(data);
-    if (!document.isObject()) {
-        if (showTransportError)
-            setError(QStringLiteral("The recorder returned an unreadable response."));
-        return false;
-    }
-
-    *response = document.object();
-    setServiceAvailable(true);
-    const bool ok = response->value(QStringLiteral("ok")).toBool();
-    if (!ok) {
-        setError(response->value(QStringLiteral("error")).toString(QStringLiteral("Recording command failed.")));
-        applyResponse(*response);
-        return false;
-    }
-    setError({});
-    return true;
+        if (done)
+            done(reply);
+    }, timeoutMilliseconds);
 }
 
-void RecorderBackend::applyResponse(const QJsonObject &response)
+void RecorderBackend::applyState(const QJsonObject &state)
 {
-    const QJsonObject state = response.value(QStringLiteral("state")).toObject();
     const bool wasRecording = m_recording;
     const QString previousLast = m_lastOutputFile;
 
@@ -1463,35 +1861,56 @@ void RecorderBackend::applyResponse(const QJsonObject &response)
 
     m_recording = state.value(QStringLiteral("recording")).toBool();
     m_paused = state.value(QStringLiteral("paused")).toBool();
-    m_durationSeconds = state.value(QStringLiteral("duration_seconds")).toInteger();
     m_outputFile = state.value(QStringLiteral("output_file")).toString();
     m_lastOutputFile = state.value(QStringLiteral("last_output_file")).toString();
     m_awaitingFirstFrame = state.value(QStringLiteral("awaiting_first_frame")).toBool();
     m_choosingSource = state.value(QStringLiteral("selecting")).toBool();
     m_selectionReady = state.value(QStringLiteral("selection_ready")).toBool();
+    m_replayArmed = state.value(QStringLiteral("replay")).toBool();
+    m_replaySaving = state.value(QStringLiteral("replay_saving")).toBool();
+    const int previousReplaySaves = std::exchange(
+        m_replaySaves, state.value(QStringLiteral("replay_saves")).toInt());
+    const int activeReplaySeconds = state.value(QStringLiteral("replay_seconds")).toInt();
+    if (m_replayArmed && activeReplaySeconds > 0 && activeReplaySeconds != m_replaySeconds) {
+        m_replaySeconds = activeReplaySeconds;
+        emit settingsChanged();
+    }
+    syncCountdown(state.value(QStringLiteral("countdown_ms")).toInteger());
+
+    m_elapsedBaseMs = state.contains(QStringLiteral("elapsed_ms"))
+        ? state.value(QStringLiteral("elapsed_ms")).toInteger()
+        : state.value(QStringLiteral("duration_seconds")).toInteger() * 1000;
+    m_elapsedClock.restart();
+    if (m_recording && !m_paused && !m_awaitingFirstFrame)
+        m_clockTimer->start();
+    else
+        m_clockTimer->stop();
+    const qint64 seconds = m_elapsedBaseMs / 1000;
+    if (seconds != m_durationSeconds) {
+        m_durationSeconds = seconds;
+        emit durationChanged();
+    }
 
     const QString stateError = state.value(QStringLiteral("last_error")).toString();
-    if (!stateError.isEmpty())
-        setError(stateError);
+    if (stateError != m_daemonError) {
+        const QString previousError = std::exchange(m_daemonError, stateError);
+        if (!stateError.isEmpty())
+            setError(stateError);
+        else if (m_errorMessage == previousError)
+            setError({});
+    }
 
     emit stateChanged();
     updateTray();
-    syncKeystrokePolling();
+    syncKeystrokes();
     syncClickHighlight();
 
     if (wasChoosingSource && !m_choosingSource) {
-        setPollInterval(1000);
         const bool wanted = m_startAfterSelection;
         m_startAfterSelection = false;
-        // applyResponse runs inside a daemon request; queue so the next one is not refused.
         if (wanted && m_selectionReady)
-            QTimer::singleShot(0, this, &RecorderBackend::beginCountdown);
+            QTimer::singleShot(0, this, &RecorderBackend::beginRecording);
     }
-
-    if (m_recording && m_awaitingFirstFrame)
-        setPollInterval(200);
-    else if (!m_choosingSource)
-        setPollInterval(1000);
 
     if (!wasCapturing && m_recording && !m_awaitingFirstFrame) {
         setMicPlaybackEnabled(false);
@@ -1504,12 +1923,42 @@ void RecorderBackend::applyResponse(const QJsonObject &response)
         playStopCue();
         notifyTray(QStringLiteral("Recording saved"), m_lastOutputFile);
         rememberRecentRecording(m_lastOutputFile);
+        if (m_copyOnStop)
+            copyRecording(m_lastOutputFile);
+        emit recordingSaved(m_lastOutputFile);
+    }
+
+    const bool replayBaseline = previousReplaySaves < 0;
+    if (replayBaseline && m_replaySaves > 0 && QFileInfo::exists(m_lastOutputFile))
+        rememberRecentRecording(m_lastOutputFile);
+    const bool replaySaved = !replayBaseline && m_replaySaves > previousReplaySaves
+        && !m_lastOutputFile.isEmpty();
+    if (replaySaved) {
+        playStopCue();
+        notifyTray(QStringLiteral("Replay saved"), m_lastOutputFile);
+        rememberRecentRecording(m_lastOutputFile);
         emit recordingSaved(m_lastOutputFile);
     }
 }
 
+void RecorderBackend::tickClock()
+{
+    const qint64 seconds = (m_elapsedBaseMs + m_elapsedClock.elapsed()) / 1000;
+    if (seconds == m_durationSeconds)
+        return;
+    m_durationSeconds = seconds;
+    emit durationChanged();
+    updateTray();
+}
+
 void RecorderBackend::setError(const QString &message)
 {
+    if (m_errorTimer) {
+        if (message.isEmpty() || message == m_daemonError || !m_serviceAvailable)
+            m_errorTimer->stop();
+        else
+            m_errorTimer->start();
+    }
     if (message == m_errorMessage)
         return;
     m_errorMessage = message;
@@ -1521,6 +1970,14 @@ void RecorderBackend::setServiceAvailable(bool available)
     if (available == m_serviceAvailable)
         return;
     m_serviceAvailable = available;
+    if (!available)
+        m_replaySaves = -1;
+    if (available) {
+        m_daemonError.clear();
+        setError({});
+        m_pushedProfile = {};
+        scheduleProfilePush();
+    }
     emit serviceAvailableChanged();
     updateTray();
 }
@@ -1541,6 +1998,9 @@ void RecorderBackend::loadSettings()
     if (!QFileInfo::exists(m_lastTrimmedOutputFile))
         m_lastTrimmedOutputFile.clear();
     m_soundCuesEnabled = settings.value(QStringLiteral("soundCuesEnabled"), true).toBool();
+    m_copyOnStop = settings.value(QStringLiteral("copyOnStop"), false).toBool();
+    if (settings.value(QStringLiteral("globalShortcuts"), false).toBool())
+        m_shortcuts->enable();
     m_showKeystrokes = settings.value(QStringLiteral("showKeystrokes"), false).toBool();
     m_keystrokeHoldSeconds = qBound(
         0.5, settings.value(QStringLiteral("keystrokeHoldSeconds"), 2.5).toDouble(), 15.0);
@@ -1562,6 +2022,9 @@ void RecorderBackend::loadSettings()
     m_webcamMirrored = settings.value(QStringLiteral("webcamMirrored"), true).toBool();
     m_startDelaySeconds = qBound(
         0, settings.value(QStringLiteral("startDelaySeconds"), 0).toInt(), 30);
+    m_replaySeconds = settings.value(QStringLiteral("replaySeconds"), 30).toInt();
+    if (!QList<int>{15, 30, 60, 120}.contains(m_replaySeconds))
+        m_replaySeconds = 30;
     m_recentRecordings.clear();
     for (const QVariant &entry : settings.value(QStringLiteral("recentRecordings")).toList()) {
         if (QFileInfo::exists(entry.toString()))
@@ -1598,10 +2061,21 @@ void RecorderBackend::setupTray()
     m_keystrokesAction->setCheckable(true);
     m_keystrokesAction->setChecked(m_showKeystrokes);
     m_trayMenu->addSeparator();
+    m_replayAction = m_trayMenu->addAction(QStringLiteral("Instant replay"));
+    m_replayAction->setCheckable(true);
+    m_saveReplayAction = m_trayMenu->addAction(QStringLiteral("Save replay"));
+    m_replayLengthMenu = m_trayMenu->addMenu(QStringLiteral("Replay length"));
+    for (int seconds : {15, 30, 60, 120}) {
+        QAction *length = m_replayLengthMenu->addAction(QStringLiteral("%1 seconds").arg(seconds));
+        length->setCheckable(true);
+        length->setData(seconds);
+        connect(length, &QAction::triggered, this, [this, seconds] { setReplaySeconds(seconds); });
+    }
+    m_trayMenu->addSeparator();
     m_openAction = m_trayMenu->addAction(QStringLiteral("Open recordings folder"));
     m_revealAction = m_trayMenu->addAction(QStringLiteral("Show last recording in folder"));
     m_openTrimAction = m_trayMenu->addAction(QStringLiteral("Open last trimmed copy"));
-    m_copyPathAction = m_trayMenu->addAction(QStringLiteral("Copy last recording path"));
+    m_copyPathAction = m_trayMenu->addAction(QStringLiteral("Copy last recording"));
     m_recentMenu = m_trayMenu->addMenu(QStringLiteral("Recent recordings"));
     m_quitAction = m_trayMenu->addAction(QStringLiteral("Quit"));
 
@@ -1616,11 +2090,13 @@ void RecorderBackend::setupTray()
     connect(m_stopAction, &QAction::triggered, this, &RecorderBackend::stopRecording);
     connect(m_discardAction, &QAction::triggered, this, &RecorderBackend::discardRecording);
     connect(m_keystrokesAction, &QAction::toggled, this, &RecorderBackend::setShowKeystrokes);
+    connect(m_replayAction, &QAction::triggered, this, &RecorderBackend::setReplayArmed);
+    connect(m_saveReplayAction, &QAction::triggered, this, &RecorderBackend::saveReplay);
     connect(m_openAction, &QAction::triggered, this, &RecorderBackend::openOutputDirectory);
     connect(m_revealAction, &QAction::triggered, this, &RecorderBackend::revealLastRecording);
     connect(m_openTrimAction, &QAction::triggered,
             this, &RecorderBackend::openLastTrimmedRecording);
-    connect(m_copyPathAction, &QAction::triggered, this, &RecorderBackend::copyLastOutputPath);
+    connect(m_copyPathAction, &QAction::triggered, this, &RecorderBackend::copyLastRecording);
     connect(m_quitAction, &QAction::triggered, qApp, &QCoreApplication::quit);
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
@@ -1654,6 +2130,19 @@ void RecorderBackend::updateTray()
     m_discardAction->setEnabled(m_serviceAvailable && m_recording);
     if (m_keystrokesAction->isChecked() != m_showKeystrokes)
         m_keystrokesAction->setChecked(m_showKeystrokes);
+    m_replayAction->setEnabled(m_serviceAvailable && !m_recording && m_countdownRemaining == 0);
+    m_replayAction->setChecked(m_replayArmed);
+    m_replayAction->setText(m_recording ? QStringLiteral("Instant replay (off while recording)")
+                                        : QStringLiteral("Instant replay"));
+    m_saveReplayAction->setEnabled(m_serviceAvailable && m_replayArmed && !m_replaySaving);
+    m_saveReplayAction->setText(m_replaySaving ? QStringLiteral("Saving replay…")
+                                               : QStringLiteral("Save last %1s").arg(m_replaySeconds));
+    for (QAction *length : m_replayLengthMenu->actions())
+        length->setChecked(length->data().toInt() == m_replaySeconds);
+    if (m_trayShowsReplay != m_replayArmed) {
+        m_trayShowsReplay = m_replayArmed;
+        m_tray->setIcon(m_replayArmed ? branding::armedTrayIcon() : branding::trayIcon());
+    }
     m_openTrimAction->setEnabled(!m_lastTrimmedOutputFile.isEmpty() && !m_processingTrim);
     m_copyPathAction->setEnabled(!m_lastOutputFile.isEmpty());
     m_revealAction->setEnabled(!m_lastOutputFile.isEmpty());
@@ -1670,6 +2159,8 @@ void RecorderBackend::updateTray()
         m_tray->setToolTip(QStringLiteral("%1 · %2")
                                .arg(m_paused ? QStringLiteral("Paused") : QStringLiteral("Recording"),
                                     formatDuration(m_durationSeconds)));
+    } else if (m_replayArmed) {
+        m_tray->setToolTip(QStringLiteral("Remcorder · Instant replay armed, last %1s").arg(m_replaySeconds));
     } else {
         m_tray->setToolTip(QStringLiteral("Remcorder · Ready"));
     }
@@ -1679,6 +2170,7 @@ void RecorderBackend::updateRecentMenu()
 {
     if (!m_recentMenu)
         return;
+    qDeleteAll(m_recentMenu->findChildren<QMenu *>(Qt::FindDirectChildrenOnly));
     m_recentMenu->clear();
     if (m_recentRecordings.isEmpty()) {
         QAction *empty = m_recentMenu->addAction(QStringLiteral("No recordings yet"));
@@ -1687,8 +2179,11 @@ void RecorderBackend::updateRecentMenu()
     }
     for (const QVariant &entry : m_recentRecordings) {
         const QString path = entry.toString();
-        QAction *action = m_recentMenu->addAction(QFileInfo(path).fileName());
-        connect(action, &QAction::triggered, this, [this, path] { openRecentRecording(path); });
+        QMenu *recording = m_recentMenu->addMenu(QFileInfo(path).fileName());
+        QAction *open = recording->addAction(QStringLiteral("Open"));
+        QAction *copy = recording->addAction(QStringLiteral("Copy to clipboard"));
+        connect(open, &QAction::triggered, this, [this, path] { openRecentRecording(path); });
+        connect(copy, &QAction::triggered, this, [this, path] { copyRecording(path); });
     }
 }
 
@@ -1803,8 +2298,10 @@ void RecorderBackend::updateTrimProgress()
         const qint64 microseconds = line.mid(sizeof("out_time_us=") - 1).toLongLong(&ok);
         if (!ok)
             continue;
-        const int progress = qBound(
-            0, static_cast<int>(microseconds / (m_trimDurationMilliseconds * 10)), 99);
+        const int passProgress = qBound(
+            0, static_cast<int>(microseconds / (m_trimDurationMilliseconds * 10)), 100);
+        const int passes = qMax<int>(1, m_trimPasses.size());
+        const int progress = qMin(99, (m_trimPassIndex * 100 + passProgress) / passes);
         if (progress != m_trimProgress) {
             m_trimProgress = progress;
             emit trimStateChanged();
@@ -1819,9 +2316,26 @@ void RecorderBackend::finishTrim(int exitCode, QProcess::ExitStatus status)
         return;
 
     const QString processError = QString::fromUtf8(m_trimProcess->readAllStandardError()).trimmed();
-    const bool encoded = status == QProcess::NormalExit && exitCode == 0
-        && QFileInfo(m_trimTemporaryFile).size() > 0;
-    const bool saved = encoded && QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    const bool passSucceeded = status == QProcess::NormalExit && exitCode == 0;
+    m_trimProcess->deleteLater();
+    m_trimProcess = nullptr;
+
+    if (passSucceeded && m_trimPassIndex + 1 < m_trimPasses.size()) {
+        ++m_trimPassIndex;
+        startTrimPass();
+        emit trimStateChanged();
+        updateTray();
+        return;
+    }
+
+    const bool encoded = passSucceeded && QFileInfo(m_trimTemporaryFile).size() > 0;
+    bool saved = encoded && QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    for (int attempt = 0; encoded && !saved && attempt < 5
+         && QFileInfo::exists(m_trimOutputFile); ++attempt) {
+        const QFileInfo taken(m_trimOutputFile);
+        m_trimOutputFile = freeOutputPath(taken.dir(), m_trimOutputStem, taken.suffix());
+        saved = QFile::rename(m_trimTemporaryFile, m_trimOutputFile);
+    }
 
     if (saved) {
         m_lastTrimmedOutputFile = m_trimOutputFile;
@@ -1839,28 +2353,27 @@ void RecorderBackend::finishTrim(int exitCode, QProcess::ExitStatus status)
         setError(QStringLiteral("The source is unchanged. Trim export failed: %1").arg(detail));
     }
 
-    m_trimProcess->deleteLater();
-    m_trimProcess = nullptr;
+    m_trimPasses.clear();
+    m_trimPassIndex = 0;
+    m_trimPassDirectory.reset();
     m_processingTrim = false;
     emit trimStateChanged();
     updateTray();
 }
 
-QString RecorderBackend::trimOutputPath(const QString &source, bool motionBlur) const
+QString RecorderBackend::trimOutputPath(const QString &source,
+                                        const QString &format,
+                                        bool motionBlur,
+                                        int sizeLimitMegabytes) const
 {
     const QFileInfo sourceInfo(source);
     const QDir directory = QFileInfo(sourceInfo.absolutePath()).isWritable()
         ? sourceInfo.dir()
         : QDir(m_outputDirectory);
-    const QString stem = sourceInfo.completeBaseName()
-        + (motionBlur ? QStringLiteral("-trim-blur") : QStringLiteral("-trim"));
-    QString candidate = directory.filePath(stem + QStringLiteral(".mp4"));
-    int suffix = 2;
-    while (QFileInfo::exists(candidate)) {
-        candidate = directory.filePath(
-            QStringLiteral("%1-%2.mp4").arg(stem).arg(suffix++));
-    }
-    return candidate;
+    return freeOutputPath(directory,
+                          ExportPresets::outputStem(sourceInfo.completeBaseName(), format,
+                                                    motionBlur, sizeLimitMegabytes),
+                          ExportPresets::outputSuffix(format));
 }
 
 QStringList RecorderBackend::videoEncoderOptions(QString *encoder) const
@@ -2116,6 +2629,9 @@ QString RecorderBackend::pulseSourceName() const
 
 QString RecorderBackend::socketPath() const
 {
+    const QString override = qEnvironmentVariable("REMCORDER_SOCKET");
+    if (!override.isEmpty())
+        return override;
     QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (runtime.isEmpty())
         runtime = QDir::tempPath() + QStringLiteral("/remcorder-%1").arg(getuid());

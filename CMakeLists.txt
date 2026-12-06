@@ -31,8 +31,16 @@ qt_add_executable(remcorder
     app/AnnotationCanvas.h
     app/main.cpp
     app/Branding.h
+    app/DaemonClient.cpp
+    app/DaemonClient.h
+    app/ExportPresets.cpp
+    app/ExportPresets.h
+    app/GlobalShortcuts.cpp
+    app/GlobalShortcuts.h
     app/RecorderBackend.cpp
     app/RecorderBackend.h
+    app/RecordingFiles.cpp
+    app/RecordingFiles.h
     app/SingleInstance.cpp
     app/SingleInstance.h
     app/TrimPreview.cpp
@@ -123,9 +131,16 @@ if(LayerShellQt_FOUND)
         #include <LayerShellQt/Window>
         int main() { static_cast<LayerShellQt::Window *>(nullptr)->setActivateOnShow(false); }
     " REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
-    unset(CMAKE_REQUIRED_LIBRARIES)
     if(REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
         target_compile_definitions(remcorder PRIVATE REMCORDER_LAYERSHELL_HAS_ACTIVATE_ON_SHOW)
+    endif()
+    check_cxx_source_compiles("
+        #include <LayerShellQt/Window>
+        int main() { static_cast<LayerShellQt::Window *>(nullptr)->setScreen(nullptr); }
+    " REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
+        target_compile_definitions(remcorder PRIVATE REMCORDER_LAYERSHELL_HAS_SET_SCREEN)
     endif()
 
     message(STATUS "LayerShellQt found: overlays pinned above other windows on Wayland")
@@ -144,7 +159,7 @@ install(TARGETS remcorder
     RUNTIME DESTINATION bin
 )
 
-option(REMCORDER_BUILD_TESTS "Build annotation tests" OFF)
+option(REMCORDER_BUILD_TESTS "Build the Qt tests" OFF)
 if(REMCORDER_BUILD_TESTS)
     enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
@@ -163,5 +178,43 @@ if(REMCORDER_BUILD_TESTS)
     target_include_directories(annotation-tests PRIVATE app)
     target_link_libraries(annotation-tests PRIVATE Qt6::Test Qt6::Quick)
     add_test(NAME annotations COMMAND annotation-tests)
-    set_tests_properties(annotations PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_tests_properties(annotations PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+
+    qt_add_executable(daemonclient-tests
+        tests/daemonclient.cpp
+        app/DaemonClient.cpp app/DaemonClient.h
+    )
+    target_include_directories(daemonclient-tests PRIVATE app)
+    target_link_libraries(daemonclient-tests PRIVATE Qt6::Test Qt6::Network)
+    add_test(NAME daemonclient COMMAND daemonclient-tests)
+
+    qt_add_executable(exportpresets-tests
+        tests/exportpresets.cpp
+        app/ExportPresets.cpp app/ExportPresets.h
+    )
+    target_include_directories(exportpresets-tests PRIVATE app)
+    target_link_libraries(exportpresets-tests PRIVATE Qt6::Test Qt6::Core)
+    add_test(NAME exportpresets COMMAND exportpresets-tests)
+
+    qt_add_executable(globalshortcuts-tests
+        tests/globalshortcuts.cpp
+        app/GlobalShortcuts.cpp app/GlobalShortcuts.h
+    )
+    target_include_directories(globalshortcuts-tests PRIVATE app)
+    target_link_libraries(globalshortcuts-tests PRIVATE Qt6::Test Qt6::DBus)
+    qt_add_executable(recordingfiles-tests
+        tests/recordingfiles.cpp
+        app/RecordingFiles.cpp app/RecordingFiles.h
+    )
+    target_include_directories(recordingfiles-tests PRIVATE app)
+    target_link_libraries(recordingfiles-tests PRIVATE Qt6::Test Qt6::Gui)
+    add_test(NAME recordingfiles COMMAND recordingfiles-tests)
+
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    if(DBUS_RUN_SESSION)
+        add_test(NAME globalshortcuts COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:globalshortcuts-tests>)
+    else()
+        add_test(NAME globalshortcuts COMMAND globalshortcuts-tests)
+    endif()
 endif()

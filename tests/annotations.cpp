@@ -111,6 +111,18 @@ private slots:
         QVERIFY(!window->isVisible());
     }
 
+    void inputHolesMaskTheWindow()
+    {
+        WindowChrome chrome;
+        QQuickWindow window;
+        window.resize(200, 100);
+        QCOMPARE(chrome.overlayRect(&window), QRectF(window.geometry()));
+        chrome.setInputHoles(&window, {QRectF(50, 10, 20, 30)});
+        QCOMPARE(window.mask(), QRegion(0, 0, 200, 100) - QRegion(50, 10, 20, 30));
+        chrome.setInputHoles(&window, {});
+        QVERIFY(window.mask().isEmpty());
+    }
+
     void shiftHoldDoesNotActivate()
     {
         AnnotationInput input;

@@ -64,9 +64,31 @@ Four processes, deliberately decoupled so the recorder never dies with the UI.
 CONTROL PLANE
   Socket: $XDG_RUNTIME_DIR/remcorder/remcorder.sock
           (override with $REMCORDER_SOCKET; falls back to /tmp/remcorder-$UID/)
-  Protocol: one JSON Request in, one JSON Response out, per connection.
-  Actions: status | start | stop | toggle | pause | resume | toggle-pause
-  Defined in internal/control/control.go — shared by daemon, CLI, and GUI.
+  The daemon reads one JSON request per connection. Command actions get one
+  JSON response.
+  The socket accepts these actions.
+    status | start | stop | discard | keystrokes | toggle | pause | resume |
+    toggle-pause | prepare-selection | cancel-selection | rename | configure |
+    replay-start | replay-stop | save-replay | subscribe
+  Send {"action":"subscribe"} to open a stream of newline-delimited JSON events.
+  The daemon sends the current state and latest keystrokes in that order, then
+  sends an event each time the recorder or keystroke monitor publishes a change.
+  A state event has the shape {"type":"state","state":<recorder.State>}.
+  A keys event has the shape {"type":"keys","keys":<keystrokes.Snapshot>}.
+  The initial keys snapshot has an empty tokens array if no snapshot has been
+  published. State includes elapsed_ms, the recorded milliseconds excluding
+  pauses. Clients can advance the clock locally after the first frame while
+  recording is active and unpaused.
+  The daemon closes the stream on shutdown or when a subscriber falls behind.
+  A start with start_delay > 0 counts down in the daemon: state carries
+  starting_at and countdown_ms, and stop, discard or toggle cancel it.
+  configure merges StartOptions into the saved profile
+  (~/.config/remcorder/profile.json). Precedence: daemon flags, then the
+  profile, then options on a single start.
+  See internal/control/control.go for the request, response, and event types.
+  The Qt app holds one subscription open and sends each command on its own
+  connection without waiting on the UI thread. It no longer polls status or
+  reads keys.json.
 
 STATE PLANE (one-way, read-only for consumers)
   The daemon atomically rewrites a JSON snapshot in the runtime dir on every
@@ -100,7 +122,10 @@ DESIGN RULES ENFORCED BY THE LAYOUT
 remcorder/
 ├── app/                      Qt 6 control center
 │   ├── main.cpp              entry point, tray/--trim flag handling
-│   ├── RecorderBackend.h/cpp C++ bridge: socket calls, device discovery,
+│   ├── GlobalShortcuts.h/cpp global shortcuts through the xdg portal
+│   ├── DaemonClient.h/cpp    async socket client: subscribe stream with
+│   │                         reconnect, non-blocking commands
+│   ├── RecorderBackend.h/cpp C++ bridge: daemon state, device discovery,
 │   │                         pactl mic control, ffmpeg jobs, QSettings
 │   └── qml/Main.qml          main window UI
 ├── cmd/
@@ -109,7 +134,7 @@ remcorder/
 ├── internal/
 │   ├── recorder/             capture engine + lifecycle (has unit tests)
 │   ├── keystrokes/           evdev reader + chord folding (has unit tests)
-│   └── control/              socket path resolution + request/response types
+│   └── control/              socket path resolution + protocol types
 ├── overlay/
 │   ├── main.qml              click-through "recording" indicator
 │   └── KeystrokeOverlay.qml  click-through keystroke chips (opt-in)
@@ -131,7 +156,7 @@ remcorder/
 --------------------------------------------------------------------------------
 5. BUILD, TEST & RELEASE
 --------------------------------------------------------------------------------
-make check      go test ./... + go vet ./... + Release CMake build + qmllint
+make check      go test ./... + go vet ./... + Release CMake build + ctest + qmllint
                 → this is the pre-push gate; CI runs exactly this.
 make            builds remcorderd, remcorderctl, and the Qt GUI
 make install    installs to ~/.local, drops user units, daemon-reload

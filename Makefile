@@ -15,13 +15,15 @@ gui: ## Build the Qt GUI only
 	cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 	cmake --build build
 
-check: ## Run Go tests/vet, build the GUI, and lint QML
+check: ## Run Go tests/vet, build and test the GUI, and lint QML
 	$(STEP) "Testing Go packages"
 	@go test ./...
 	@go vet ./...
 	$(STEP) "Building the GUI"
-	@cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+	@cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DREMCORDER_BUILD_TESTS=ON
 	@cmake --build build
+	$(STEP) "Testing the GUI"
+	@ctest --test-dir build --output-on-failure
 	$(STEP) "Linting QML"
 	@$(QMLLINT) app/qml/Main.qml app/qml/RegionSelector.qml
 	@$(QMLLINT) overlay/main.qml overlay/KeystrokeOverlay.qml
@@ -51,7 +53,8 @@ install: check ## Run checks, then install binaries, assets, and user services t
 	@scripts/install-summary.sh "$(PREFIX)"
 
 tray: install ## Install and autostart the tray app
-	install -Dm644 packaging/remcorder-tray.desktop "$(AUTOSTART_DIR)/remcorder-tray.desktop"
+	install -d "$(AUTOSTART_DIR)"
+	sed 's|^Exec=remcorder |Exec="$(PREFIX)/bin/remcorder" |' packaging/remcorder-tray.desktop > "$(AUTOSTART_DIR)/remcorder-tray.desktop"
 	pkill -x remcorder || true
 	setsid "$(PREFIX)/bin/remcorder" --tray >/dev/null 2>&1 < /dev/null &
 

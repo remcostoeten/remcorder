@@ -46,7 +46,7 @@ Window {
             windowChrome.moveOverlay(pill, Math.round((output.width - width) / 2), 0, 0, bottomOffset)
             return
         }
-        const target = Qt.application.screens.length > 0 ? Qt.application.screens[0] : null
+        const target = screen ?? (Qt.application.screens.length > 0 ? Qt.application.screens[0] : null)
         if (!target)
             return
         x = target.virtualX + Math.round((target.width - width) / 2)
@@ -81,7 +81,7 @@ Window {
     readonly property bool stripPainted: stripAttached && strip.opacity > 0
 
     function syncInputRect() {
-        const rects = [Qt.rect(0, pill.stripHeight, shell.width, pill.capsuleHeight)]
+        const rects = [Qt.rect(0, pill.stripHeight, shell.implicitWidth, pill.capsuleHeight)]
         if (stripPainted)
             rects.push(Qt.rect(0, 0, Math.max(strip.implicitWidth, 1), pill.stripHeight))
         windowChrome.setInputRects(pill, rects)
@@ -109,6 +109,7 @@ Window {
         width: implicitWidth
         height: pill.capsuleHeight
         radius: height / 2
+        onImplicitWidthChanged: pill.syncInputRect()
         color: "#F2101013"
         border.width: 1
         border.color: Qt.rgba(pill.accent.r, pill.accent.g, pill.accent.b, 0.45)
@@ -248,6 +249,7 @@ Window {
 
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter
+                showsToolTip: false
                 visible: !pill.counting
                 glyph: backend.paused ? "play" : "pause"
                 hint: backend.paused ? "Resume" : "Pause"
@@ -259,6 +261,7 @@ Window {
 
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter
+                showsToolTip: false
                 visible: !pill.counting
                 glyph: "stop"
                 hint: "Stop and save"
@@ -271,6 +274,7 @@ Window {
 
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter
+                showsToolTip: false
                 visible: !pill.counting
                 glyph: "trash"
                 hint: pill.confirmingDiscard ? "Click again to discard" : "Stop without saving"
@@ -282,6 +286,7 @@ Window {
 
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter
+                showsToolTip: false
                 visible: !pill.counting
                 glyph: "keys"
                 hint: backend.showKeystrokes ? "Hide keystrokes" : "Show keystrokes"
@@ -292,6 +297,7 @@ Window {
 
             PillButton {
                 anchors.verticalCenter: parent.verticalCenter
+                showsToolTip: false
                 visible: pill.counting
                 glyph: "close"
                 hint: "Cancel"

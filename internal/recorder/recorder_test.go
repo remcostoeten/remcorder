@@ -108,7 +108,7 @@ func TestDurationExcludesPausedTime(t *testing.T) {
 	now := time.Now()
 	engine := &Recorder{
 		cmd:       &exec.Cmd{Process: &os.Process{Pid: 123}},
-		startedAt: now.Add(-10 * time.Second),
+		startedAt: now.Add(-10375 * time.Millisecond),
 		paused:    true,
 		pausedAt:  now.Add(-2 * time.Second),
 		pausedFor: 3 * time.Second,
@@ -117,6 +117,9 @@ func TestDurationExcludesPausedTime(t *testing.T) {
 	state := engine.stateLocked(now)
 	if state.DurationSeconds != 5 {
 		t.Fatalf("DurationSeconds = %d, want 5", state.DurationSeconds)
+	}
+	if state.ElapsedMS != 5375 {
+		t.Fatalf("ElapsedMS = %d, want 5375", state.ElapsedMS)
 	}
 	if !state.Paused {
 		t.Fatal("Paused = false, want true")
@@ -178,6 +181,42 @@ exit 7
 	}
 }
 
+func TestUnexpectedExitKeepsOnlyTheEndOfALongLog(t *testing.T) {
+	tempDirectory := t.TempDir()
+	binary := writeFakeRecorder(t, tempDirectory, `
+count=0
+while [ "$count" -lt 2000 ]; do echo "update fps: 60" >&2; count=$((count + 1)); done
+echo "capture source unavailable" >&2
+exit 7
+`)
+	engine := testRecorder(tempDirectory, binary)
+
+	if _, err := engine.Start(); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for engine.State().Recording && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	state := engine.State()
+	if state.Recording {
+		t.Fatal("recorder did not notice child exit")
+	}
+	if !strings.HasSuffix(state.LastError, "capture source unavailable") {
+		t.Fatalf("LastError does not end with the failure: %q", state.LastError)
+	}
+	if len(state.LastError) > stderrTailLimit+200 {
+		t.Fatalf("LastError is %d bytes, want at most %d", len(state.LastError), stderrTailLimit+200)
+	}
+	_, detail, _ := strings.Cut(state.LastError, "exit status 7: ")
+	for _, line := range strings.Split(detail, "\n") {
+		if line != "update fps: 60" && line != "capture source unavailable" {
+			t.Fatalf("LastError holds a cut-off line: %q", line)
+		}
+	}
+}
+
 func testRecorder(outputDirectory, binary string) *Recorder {
 	return &Recorder{
 		config: Config{
@@ -224,6 +263,9 @@ while true; do sleep 0.05; done
 	}
 	if !strings.Contains(string(arguments), "-w\nregion\n") {
 		t.Fatalf("arguments = %q, want -w region", arguments)
+	}
+	if !strings.Contains(string(arguments), "-v\nno\n") {
+		t.Fatalf("arguments = %q, want -v no", arguments)
 	}
 }
 
@@ -298,5 +340,18 @@ while true; do sleep 0.05; done
 	}
 	if _, err := engine.Rename("   "); err == nil {
 		t.Fatal("Rename() with an empty name succeeded, want error")
+	}
+}
+
+func TestResolveCodecFallsBackToSupportedCodec(t *testing.T) {
+	nvidia := map[string]bool{"h264": true, "hevc": true}
+	if got := resolveCodec("vp9", nvidia); got != "h264" {
+		t.Fatalf("resolveCodec(vp9) = %q, want h264", got)
+	}
+	if got := resolveCodec("hevc", nvidia); got != "hevc" {
+		t.Fatalf("resolveCodec(hevc) = %q, want hevc", got)
+	}
+	if got := resolveCodec("vp9", nil); got != "vp9" {
+		t.Fatalf("resolveCodec(vp9, unknown) = %q, want vp9", got)
 	}
 }

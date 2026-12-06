@@ -1,20 +1,30 @@
 #pragma once
 
+#include "DaemonClient.h"
+#include "ExportPresets.h"
+#include "GlobalShortcuts.h"
+
 #include <QAudioFormat>
 #include <QElapsedTimer>
 #include <QObject>
 #include <QJsonObject>
 #include <QProcess>
+#include <QDateTime>
+#include <QHash>
+#include <QTemporaryDir>
 #include <QSystemTrayIcon>
 #include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
+
+#include <memory>
 
 class QAction;
 class QAudioSink;
 class QAudioSource;
 class QIODevice;
 class QMenu;
+class RecordingMuter;
 class QTimer;
 
 class RecorderBackend final : public QObject
@@ -27,7 +37,7 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
     Q_PROPERTY(QString initialTrimPath READ initialTrimPath CONSTANT)
     Q_PROPERTY(bool startHidden READ startHidden CONSTANT)
-    Q_PROPERTY(qint64 durationSeconds READ durationSeconds NOTIFY stateChanged)
+    Q_PROPERTY(qint64 durationSeconds READ durationSeconds NOTIFY durationChanged)
     Q_PROPERTY(QString outputFile READ outputFile NOTIFY stateChanged)
     Q_PROPERTY(QString lastOutputFile READ lastOutputFile NOTIFY stateChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorChanged)
@@ -49,6 +59,10 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(QString outputDirectory READ outputDirectory WRITE setOutputDirectory NOTIFY settingsChanged)
     Q_PROPERTY(bool captureCursor READ captureCursor WRITE setCaptureCursor NOTIFY settingsChanged)
     Q_PROPERTY(bool soundCuesEnabled READ soundCuesEnabled WRITE setSoundCuesEnabled NOTIFY settingsChanged)
+    Q_PROPERTY(bool shortcutsAvailable READ shortcutsAvailable NOTIFY shortcutsChanged)
+    Q_PROPERTY(bool shortcutsBound READ shortcutsBound NOTIFY shortcutsChanged)
+    Q_PROPERTY(QVariantList shortcutList READ shortcutList NOTIFY shortcutsChanged)
+    Q_PROPERTY(bool startAtLogin READ startAtLogin WRITE setStartAtLogin NOTIFY startAtLoginChanged)
     Q_PROPERTY(bool showKeystrokes READ showKeystrokes WRITE setShowKeystrokes NOTIFY settingsChanged)
     Q_PROPERTY(double keystrokeHoldSeconds READ keystrokeHoldSeconds WRITE setKeystrokeHoldSeconds NOTIFY settingsChanged)
     Q_PROPERTY(QString keystrokePlacement READ keystrokePlacement WRITE setKeystrokePlacement NOTIFY settingsChanged)
@@ -69,6 +83,12 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool choosingSource READ choosingSource NOTIFY stateChanged)
     Q_PROPERTY(bool awaitingFirstFrame READ awaitingFirstFrame NOTIFY stateChanged)
     Q_PROPERTY(QVariantList recentRecordings READ recentRecordings NOTIFY recentRecordingsChanged)
+    Q_PROPERTY(bool copyOnStop READ copyOnStop WRITE setCopyOnStop NOTIFY settingsChanged)
+    Q_PROPERTY(QStringList mutingRecordings READ mutingRecordings NOTIFY muteStateChanged)
+    Q_PROPERTY(QVariantMap audioTracks READ audioTracks NOTIFY audioTracksChanged)
+    Q_PROPERTY(bool replayArmed READ replayArmed NOTIFY stateChanged)
+    Q_PROPERTY(bool replaySaving READ replaySaving NOTIFY stateChanged)
+    Q_PROPERTY(int replaySeconds READ replaySeconds WRITE setReplaySeconds NOTIFY settingsChanged)
 
     Q_PROPERTY(bool micMonitorEnabled READ micMonitorEnabled WRITE setMicMonitorEnabled NOTIFY micMonitorChanged)
     Q_PROPERTY(bool micMonitorActive READ micMonitorActive NOTIFY micMonitorChanged)
@@ -111,6 +131,11 @@ public:
     QString outputDirectory() const { return m_outputDirectory; }
     bool captureCursor() const { return m_captureCursor; }
     bool soundCuesEnabled() const { return m_soundCuesEnabled; }
+    bool shortcutsAvailable() const { return m_shortcuts->available(); }
+    bool shortcutsBound() const { return m_shortcuts->bound(); }
+    QVariantList shortcutList() const { return m_shortcuts->shortcuts(); }
+    bool startAtLogin() const;
+    void setStartAtLogin(bool value);
     bool showKeystrokes() const { return m_showKeystrokes; }
     QVariantList keystrokeTokens() const { return m_keystrokeTokens; }
     bool keystrokesVisible() const { return m_keystrokesVisible; }
@@ -141,6 +166,14 @@ public:
     bool choosingSource() const { return m_choosingSource; }
     bool awaitingFirstFrame() const { return m_awaitingFirstFrame; }
     QVariantList recentRecordings() const { return m_recentRecordings; }
+    bool copyOnStop() const { return m_copyOnStop; }
+    void setCopyOnStop(bool value);
+    QStringList mutingRecordings() const;
+    QVariantMap audioTracks() const { return m_audioTracks; }
+    bool replayArmed() const { return m_replayArmed; }
+    bool replaySaving() const { return m_replaySaving; }
+    int replaySeconds() const { return m_replaySeconds; }
+    void setReplaySeconds(int value);
 
     bool micMonitorEnabled() const { return m_micMonitorEnabled; }
     bool micMonitorActive() const { return m_micSource != nullptr; }
@@ -176,9 +209,12 @@ public:
     Q_INVOKABLE void stopRecording();
     Q_INVOKABLE void discardRecording();
     Q_INVOKABLE void togglePause();
-    Q_INVOKABLE void refreshState();
+    Q_INVOKABLE void setReplayArmed(bool armed);
+    Q_INVOKABLE void saveReplay();
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void startService();
+    Q_INVOKABLE void setUpShortcuts();
+    Q_INVOKABLE void turnOffShortcuts();
     Q_INVOKABLE void chooseOutputDirectory();
     Q_INVOKABLE void openOutputDirectory();
     Q_INVOKABLE void openLastRecording();
@@ -190,7 +226,22 @@ public:
                                 double endSeconds,
                                 bool motionBlur,
                                 const QString &motionBlurStrength,
-                                double volume);
+                                double volume,
+                                const QString &format,
+                                int gifWidth,
+                                int gifFps,
+                                int sizeLimitMegabytes);
+    Q_INVOKABLE QVariantMap exportEstimate(const QString &source,
+                                           double sourceSeconds,
+                                           double startSeconds,
+                                           double endSeconds,
+                                           const QString &format,
+                                           int gifWidth,
+                                           int gifFps,
+                                           int sizeLimitMegabytes,
+                                           bool keepAudio,
+                                           const QVariantMap &media) const;
+    Q_INVOKABLE void probeMedia(const QString &path);
     Q_INVOKABLE void loadWaveform(const QString &path);
     Q_INVOKABLE void cancelWaveform();
     Q_INVOKABLE void renderBlurPreview(const QString &source,
@@ -199,7 +250,10 @@ public:
     Q_INVOKABLE void cancelBlurPreview();
     Q_INVOKABLE void openLastTrimmedRecording();
     Q_INVOKABLE QString formatDuration(qint64 seconds) const;
-    Q_INVOKABLE void copyLastOutputPath();
+    Q_INVOKABLE void copyRecording(const QString &path);
+    Q_INVOKABLE void copyLastRecording();
+    Q_INVOKABLE void probeAudio(const QString &path);
+    Q_INVOKABLE void muteRecording(const QString &path);
     Q_INVOKABLE void openRecentRecording(const QString &path);
     Q_INVOKABLE void revealRecording(const QString &path);
     Q_INVOKABLE void revealLastRecording();
@@ -209,12 +263,17 @@ public:
 
 signals:
     void stateChanged();
+    void durationChanged();
+    void renameFinished(const QString &error);
     void serviceAvailableChanged();
     void devicesChanged();
     void settingsChanged();
+    void shortcutsChanged();
+    void startAtLoginChanged();
     void errorChanged();
     void trimStateChanged();
     void waveformReady(const QString &path, const QVariantList &peaks);
+    void mediaInfoReady(const QString &path, const QVariantMap &info);
     void blurPreviewReady(const QString &blurredPath, const QString &splitPath);
     void blurPreviewFailed(const QString &message);
     void micMonitorChanged();
@@ -225,13 +284,19 @@ signals:
     void keystrokesChanged();
     void requestShow();
     void recordingSaved(const QString &path);
+    void recordingCopied(const QString &path);
+    void muteStateChanged();
+    void audioTracksChanged();
+    void muteFinished(const QString &path, const QString &error);
 
 private:
-    bool request(const QJsonObject &payload,
-                 QJsonObject *response,
-                 bool showTransportError,
-                 int timeoutMilliseconds = 1200);
-    void applyResponse(const QJsonObject &response);
+    void triggerShortcut(const QString &id);
+    QString autostartPath() const;
+    void sendCommand(const QJsonObject &payload,
+                     int timeoutMilliseconds,
+                     DaemonClient::Callback done = {});
+    void applyState(const QJsonObject &state);
+    void tickClock();
     void setError(const QString &message);
     void setServiceAvailable(bool available);
     void loadSettings();
@@ -241,11 +306,14 @@ private:
     void updateRecentMenu();
     void notifyTray(const QString &title, const QString &path);
     void rememberRecentRecording(const QString &path);
+    QJsonObject recordingOptions() const;
+    void scheduleProfilePush();
+    void pushProfile();
     void beginRecording();
-    void beginCountdown();
+    void syncCountdown(qint64 remainingMilliseconds);
+    void updateCountdown();
     bool prepareCaptureSelection();
     void abandonCaptureSelection();
-    void setPollInterval(int milliseconds);
     void playCue(const QList<QPair<double, int>> &tones);
     void releaseCueSink();
     void playStartCue();
@@ -257,17 +325,22 @@ private:
     void readWaveformSamples();
     void finishWaveform(int exitCode, QProcess::ExitStatus status);
     void finishBlurPreview(int exitCode, QProcess::ExitStatus status);
-    QString trimOutputPath(const QString &source, bool motionBlur) const;
+    void startTrimPass();
+    ExportPresets::MediaInfo mediaInfo(const QString &path);
+    QString trimOutputPath(const QString &source,
+                           const QString &format,
+                           bool motionBlur,
+                           int sizeLimitMegabytes) const;
     QStringList videoEncoderOptions(QString *encoder) const;
     QString socketPath() const;
-    QString keystrokePath() const;
-    void syncKeystrokePolling();
+    void syncKeystrokes();
     void syncClickHighlight();
     bool clickEffectArmed() const;
     void armClickEffect(bool armed);
     void seedClickEffectDefaults() const;
     void pushKeystrokeOptions();
-    void pollKeystrokes();
+    void applyKeystrokes(const QJsonObject &snapshot);
+    void processKeystrokes();
     void clearKeystrokes();
     QVariantList discover(const QString &argument, bool inputs) const;
     void syncMicMonitor();
@@ -295,6 +368,19 @@ private:
     QString m_trimTemporaryFile;
     qint64 m_trimDurationMilliseconds = 0;
     QByteArray m_trimProgressBuffer;
+    QString m_trimFfmpeg;
+    QList<QStringList> m_trimPasses;
+    int m_trimPassIndex = 0;
+    std::unique_ptr<QTemporaryDir> m_trimPassDirectory;
+    QString m_trimOutputStem;
+    struct CachedMediaInfo
+    {
+        qint64 size = 0;
+        QDateTime modified;
+        ExportPresets::MediaInfo info;
+    };
+    QHash<QString, CachedMediaInfo> m_mediaInfoCache;
+    QProcess *m_mediaProbeProcess = nullptr;
     QVariantList m_monitors;
     QVariantList m_outputDevices;
     QVariantList m_inputDevices;
@@ -317,10 +403,11 @@ private:
     QVariantList m_keystrokeTokens;
     bool m_keystrokesVisible = false;
     QString m_keystrokeError;
-    QByteArray m_keystrokeRaw;
+    QJsonObject m_keystrokeSnapshot;
+    QJsonObject m_keystrokeProcessed;
     qint64 m_keystrokeUpdatedMs = 0;
     int m_keystrokeHoldMs = 2500;
-    QTimer *m_keystrokeTimer = nullptr;
+    QTimer *m_keystrokeFadeTimer = nullptr;
     bool m_highlightClicks = false;
     bool m_clickEffectLoadedHere = false;
     bool m_clickHighlightActive = false;
@@ -333,14 +420,32 @@ private:
     int m_startDelaySeconds = 0;
     int m_countdownRemaining = 0;
     QTimer *m_countdownTimer = nullptr;
+    qint64 m_countdownEndsAt = 0;
     bool m_choosingSource = false;
     bool m_selectionReady = false;
     bool m_awaitingFirstFrame = false;
     bool m_startAfterSelection = false;
     QVariantList m_recentRecordings;
+    bool m_copyOnStop = false;
+    QVariantMap m_audioTracks;
+    RecordingMuter *m_muter = nullptr;
+    QString m_renamingRecording;
+    bool m_replayArmed = false;
+    bool m_replaySaving = false;
+    int m_replaySeconds = 30;
+    int m_replaySaves = -1;
+    bool m_replayRestartPending = false;
     QString m_lastNotificationPath;
 
-    bool m_requestInFlight = false;
+    DaemonClient *m_daemon = nullptr;
+    GlobalShortcuts *m_shortcuts = nullptr;
+    bool m_serviceStartRequested = false;
+    bool m_profilePushInFlight = false;
+    QString m_daemonError;
+    QTimer *m_errorTimer = nullptr;
+    QTimer *m_clockTimer = nullptr;
+    QElapsedTimer m_elapsedClock;
+    qint64 m_elapsedBaseMs = 0;
 
     bool m_micMonitorEnabled = false;
     bool m_micPlaybackEnabled = false;
@@ -358,7 +463,8 @@ private:
     QIODevice *m_cueBuffer = nullptr;
     QElapsedTimer m_micPeakAge;
 
-    QTimer *m_pollTimer = nullptr;
+    QTimer *m_profileTimer = nullptr;
+    QJsonObject m_pushedProfile;
     QSystemTrayIcon *m_tray = nullptr;
     QMenu *m_trayMenu = nullptr;
     QAction *m_showAction = nullptr;
@@ -367,6 +473,10 @@ private:
     QAction *m_stopAction = nullptr;
     QAction *m_discardAction = nullptr;
     QAction *m_keystrokesAction = nullptr;
+    QAction *m_replayAction = nullptr;
+    QAction *m_saveReplayAction = nullptr;
+    QMenu *m_replayLengthMenu = nullptr;
+    bool m_trayShowsReplay = false;
     QAction *m_openAction = nullptr;
     QAction *m_revealAction = nullptr;
     QAction *m_openTrimAction = nullptr;

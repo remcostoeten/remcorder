@@ -30,22 +30,49 @@ can bring the right window forward first. During the countdown the hero card
 shows the seconds left and the record button turns into a cancel button; `Esc`,
 the tray's stop entry, and clicking the button all abort it.
 
+The daemon runs the countdown, so a keybound `remcorderctl toggle` counts down
+too, and pressing the shortcut again during the countdown cancels it.
+
 **Capture → Sound cues** plays a synthesized two-note ping when a recording
 starts, a falling pair when it stops, and a tick per countdown second. The tones
 are generated in memory and played through the default output device, so they do
 not depend on the system bell being enabled. Toggling the setting on plays a
 sample ping.
 
+## Instant replay
+
+Instant replay keeps the last few seconds of your screen in memory, so you can
+save something that already happened, like a bug that showed up once. Turn it on
+under **Recording → Instant replay** or from the tray, and pick 15, 30, 60 or
+120 seconds. It uses the same capture source, audio and quality as a recording.
+
+While it runs, the tray icon shows a red dot and the window shows **Save last
+30s**. Save from there, the tray, the global shortcut or `remcorderctl
+save-replay`. The file lands in the recordings folder and shows in the
+**Recording saved** card like any other recording. The buffer keeps running
+after a save.
+
+Replay and a normal recording do not run at the same time. Starting a recording
+stops the replay buffer without saving it; turn replay on again when the
+recording is done. Picking a portal source for a recording stops it too. The
+buffer lives in RAM, so longer lengths at high quality use more memory.
+
+Instant replay needs a gpu-screen-recorder build with the `-ipc` option, which
+reports the saved file once it is complete.
+
 ## Screen annotations
 
 The native app's **Annotation pen** works while Remcorder is open, including in
 the tray. **Double-tap left Shift within 350ms** to enter drawing mode, then drag
-with the left mouse button to draw. Double-tap left Shift again to return pointer input to the desktop;
-the drawings remain visible and click through.
+with the left mouse button to draw. The recording pill stays clickable while
+drawing; everything else receives no pointer input. Double-tap left Shift again
+to return pointer input to the desktop; the drawings remain visible and click
+through.
 
-In drawing mode, **double right-click within 350ms** to open the
-color palette. Choose a swatch, or **scroll up/down** while the palette is open
-to increase/decrease the width (1–40px). Leaving drawing mode closes the palette.
+Pick a **Pen color** in Overlay settings, or in drawing mode **double
+right-click within 350ms** to open the color palette. Choose a swatch, or
+**scroll up/down** while the palette is open to increase/decrease the width
+(1–40px). Leaving drawing mode closes the palette.
 Shift used with typing does not count; other keyboard keys leave drawing mode.
 
 Set **Drawings stay (seconds)** in Overlay settings, or **Visible for** in the
@@ -85,9 +112,32 @@ pencil) to rename the file in place — the extension is kept, and a name that i
 already taken is refused inline. **Open** plays the file, **Show in folder**
 selects it in your file manager (through `org.freedesktop.FileManager1`, falling
 back to opening the folder), **Trim** opens the editor, and the copy button puts
-the path on the clipboard. The card stays for the last recording until you
-dismiss it or start a new one; the Library and the tray menu also offer
-**Show in folder** per recording.
+the recording itself on the clipboard. The card stays for the last recording
+until you dismiss it or start a new one; the Library and the tray menu also
+offer **Show in folder** per recording.
+
+### Copy to the clipboard
+
+The copy button places the file on the clipboard as a file, not as text, so
+Slack, Discord, Teams, a GitHub comment or a file manager paste the video
+itself. Apps that only accept text paste the path instead. The Library has the
+same button on every recording, and the tray menu offers **Copy last recording**
+and **Copy to clipboard** under each entry in **Recent recordings**.
+
+Turn on **Recording → Copy when saved** to copy every new recording as soon as
+it is saved.
+
+### Mute a recording
+
+The speaker button on the card, and on each recording in the Library, removes
+the audio track from the file. The video is copied as is, without re-encoding,
+so it takes a moment even for long recordings. The original file is replaced,
+because the point is that the audio no longer exists: ffmpeg writes a hidden
+copy next to it, which then replaces the original in one step. If ffmpeg is
+missing or fails, an error appears on the card and the original stays
+untouched. The card shows the new size and **No audio** afterwards, and the
+button is disabled for files without an audio track. Muting needs `ffmpeg` and
+`ffprobe`.
 
 ## Trimming
 
@@ -127,6 +177,25 @@ choice rather than a persistent setting, so nothing is processed unless you ask
 for it. The result is named
 `recording-trim.mp4`, or `recording-trim-blur.mp4` when blur is on.
 
+The **Export as** card picks the output format. The estimated size of the
+result shows next to the title and updates as you move the range.
+
+- **Video** is the normal export described above.
+- **GIF** builds a palette from the selected range and applies it in one pass.
+  Choose a width of 480 px, 720 px, or the original width (never upscaled) and
+  10, 15, or 24 fps. GIFs have no sound, so the Audio card is disabled. Motion
+  blur still applies before the conversion. The GIF size estimate is rough
+  because it depends on how much of the screen moves.
+- **Fit size** targets 10, 25, or 50 MB for chat apps and issue trackers with an
+  upload cap. The video bitrate comes from the selected range's length minus
+  128 kbps of audio, with a 6% safety margin, and the copy is encoded twice with
+  libx264 so it lands under the limit. Progress covers both passes. Ranges too
+  long to reach a watchable bitrate show a warning and cannot be exported; pick
+  a shorter range or a larger limit.
+
+A GIF is named `recording-trim.gif` and a size-limited copy
+`recording-trim-25mb.mp4`, with `-blur` added after `-trim` when blur is on.
+
 You can also open the editor directly:
 
 ```sh
@@ -146,21 +215,63 @@ remcorderctl discard                  # stop and delete the file instead of keep
 remcorderctl toggle
 remcorderctl rename "demo take"       # rename the last recording; the extension is kept
 remcorderctl --json status
+remcorderctl watch
 remcorderctl --delay 3s start
 remcorderctl --open stop              # open the recording when it stops
 remcorderctl --open-dir stop          # open the recording's folder when it stops
+remcorderctl configure                # show the saved recording profile
+remcorderctl configure -capture portal -fps 30
+remcorderctl start -capture screen    # one recording only; the profile is unchanged
+remcorderctl replay-start             # keep the last 30 seconds in memory
+remcorderctl replay-start -replay-seconds 60
+remcorderctl save-replay              # save the buffer to the recordings folder
+remcorderctl --open save-replay       # save it and open the file
+remcorderctl replay-stop              # stop the buffer without saving
 ```
 
-`--delay` only applies to `start` and waits before sending the command, so you
-can switch windows before capture begins. `--open`/`--open-dir` only fire on
+`configure` changes the saved recording profile that `start` and `toggle` use
+when they get no options of their own. The app saves your choices there whenever
+you change a setting, so a keybound `toggle` records the same capture source,
+region, audio, quality and keystroke setting as the record button. It accepts
+`-capture`, `-region`, `-fps`, `-audio`, `-codec` and `-quality`; `-audio ""`
+turns audio off. The same flags on `start` or `toggle` apply to that one
+recording. The profile lives in `~/.config/remcorder/profile.json`.
+
+`--delay` counts down before the recording starts, so you can switch windows
+first. Like the other recording flags it works on `start` and `toggle` for one
+recording, or on `configure` to save it. `stop` or `toggle` during the countdown
+cancels it. `--open`/`--open-dir` only fire on
 `stop`/`toggle` calls that actually end a recording, and use `xdg-open` to launch
 the file or folder in your default application.
 
-Bind `remcorderctl toggle` to a compositor shortcut. For example, in Hyprland:
+`replay-start` takes the same recording options as `start`, plus
+`-replay-seconds` (5 to 600). `configure -replay-seconds 60` saves the length in
+the profile.
+
+`remcorderctl watch` prints newline-delimited JSON. The first two lines give the current recorder state and latest keystroke snapshot. The command then prints changes until you interrupt it or the daemon closes the connection. See the [daemon control protocol](../STACK.txt) for the event format.
+
+## Global shortcuts
+
+**Recording → Shortcuts → Set up shortcuts** registers three shortcuts through
+the desktop's global shortcuts portal: start or stop recording, pause or resume,
+and save instant replay. The desktop shows a dialog to pick the keys, with
+Meta+Shift+R, Meta+Shift+P and Meta+Alt+R suggested. If you set up shortcuts
+before instant replay existed, restart the app to get the third
+one. Afterwards the app lists the keys it got; **Change keys** opens the
+desktop's shortcut settings and **Turn off** removes them. The shortcuts act
+like the record and pause buttons, countdown and portal picker included.
+
+Portal shortcuts only fire while the app runs, so keep it in the tray. **Start
+at login** writes `~/.config/autostart/remcorder-tray.desktop`, the same file
+`make tray` installs.
+
+Without the portal, bind `remcorderctl toggle` to a compositor shortcut. For
+example, in Hyprland:
 
 ```ini
 bind = SUPER SHIFT, R, exec, remcorderctl toggle
 bind = SUPER SHIFT, P, exec, remcorderctl toggle-pause
+bind = SUPER ALT, R, exec, remcorderctl save-replay
 ```
 
 ## Daemon options
@@ -172,15 +283,19 @@ To use portal selection by default from the CLI, put the following in
 REMCORDER_DAEMON_ARGS=-capture portal
 ```
 
-Restart with `systemctl --user restart remcorder.service`. The app can override
-these defaults per recording. Available daemon options:
+Restart with `systemctl --user restart remcorder.service`. These flags are the
+starting point. The saved recording profile overrides them, and options sent
+with a single start override both. Once the app has run, its settings are in
+the profile, so change them in the app or with `remcorderctl configure` rather
+than here. Delete `~/.config/remcorder/profile.json` to go back to the flags.
+Available daemon options:
 
 ```text
 -capture screen|portal|region|DP-1
 -region 1280x720+320+180
 -fps 60
 -audio default_output
--codec h264|hevc|av1
+-codec vp9|vp8|h264|hevc|av1
 -quality medium|high|very_high|ultra
 -output-dir /path/to/recordings
 -cursor=true|false
@@ -209,8 +324,9 @@ picks the hold time (1s to 10s). **Placement** chooses where the chips live:
 
 Everything is sent to the daemon per recording, so no restart is needed.
 
-For `remcorderctl start` and other scripted recordings the daemon's own flags
-set the default instead:
+`remcorderctl start` and keybound toggles follow the app's setting through the
+saved recording profile. Without a profile the daemon's own flags set the
+default:
 
 ```sh
 mkdir -p ~/.config/remcorder

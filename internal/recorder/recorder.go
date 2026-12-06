@@ -1,7 +1,6 @@
 package recorder
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +32,7 @@ var (
 	ErrAlreadySelecting = errors.New("a capture picker is already open")
 	ErrSelectionAborted = errors.New("the capture selection was cancelled")
 	ErrNothingToRename  = errors.New("there is no finished recording to rename")
+	ErrCountingDown     = errors.New("a countdown to a recording is already running")
 )
 
 type Config struct {
@@ -47,6 +47,8 @@ type Config struct {
 	RestorePortalSession bool
 	Keystrokes           bool
 	KeystrokeHold        float64
+	StartDelay           float64
+	ReplaySeconds        int
 }
 
 type StartOptions struct {
@@ -61,6 +63,8 @@ type StartOptions struct {
 	RestorePortalSession *bool    `json:"restore_portal_session,omitempty"`
 	Keystrokes           *bool    `json:"keystrokes,omitempty"`
 	KeystrokeHold        *float64 `json:"keystroke_hold,omitempty"`
+	StartDelay           *float64 `json:"start_delay,omitempty"`
+	ReplaySeconds        int      `json:"replay_seconds,omitempty"`
 }
 
 type State struct {
@@ -69,6 +73,7 @@ type State struct {
 	StartedAt          string  `json:"started_at,omitempty"`
 	ObservedAt         string  `json:"observed_at"`
 	DurationSeconds    int64   `json:"duration_seconds"`
+	ElapsedMS          int64   `json:"elapsed_ms"`
 	OutputFile         string  `json:"output_file,omitempty"`
 	LastOutputFile     string  `json:"last_output_file,omitempty"`
 	PID                int     `json:"pid,omitempty"`
@@ -78,6 +83,18 @@ type State struct {
 	KeystrokeHold      float64 `json:"keystroke_hold,omitempty"`
 	Selecting          bool    `json:"selecting"`
 	SelectionReady     bool    `json:"selection_ready"`
+	StartingAt         string  `json:"starting_at,omitempty"`
+	CountdownMS        int64   `json:"countdown_ms,omitempty"`
+	Replay             bool    `json:"replay"`
+	ReplaySeconds      int     `json:"replay_seconds,omitempty"`
+	ReplaySaving       bool    `json:"replay_saving"`
+	ReplaySaves        int     `json:"replay_saves"`
+}
+
+type countdown struct {
+	config  Config
+	startAt time.Time
+	timer   *time.Timer
 }
 
 type Recorder struct {
@@ -85,6 +102,7 @@ type Recorder struct {
 	config             Config
 	binary             string
 	firstFrameSupport  bool
+	videoCodecs        map[string]bool
 	cmd                *exec.Cmd
 	done               chan struct{}
 	startedAt          time.Time
@@ -99,11 +117,20 @@ type Recorder struct {
 	discarding         bool
 	keystrokes         bool
 	keystrokeHold      float64
-	stderr             bytes.Buffer
+	stderr             *tailBuffer
 	stateListener      func(State)
 	selectCmd          *exec.Cmd
 	selectionReady     bool
 	selectionCancelled bool
+	profile            StartOptions
+	profilePath        string
+	countdown          *countdown
+	replay             *replayBuffer
+	replaySaves        int
+	replayIPCSupport   bool
+	stateRevision      uint64
+	publishMu          sync.Mutex
+	publishedRevision  uint64
 }
 
 func New(config Config) (*Recorder, error) {
@@ -115,12 +142,48 @@ func New(config Config) (*Recorder, error) {
 	if err != nil {
 		return nil, errors.New("gpu-screen-recorder was not found in PATH")
 	}
-	return &Recorder{config: config, binary: binary, firstFrameSupport: supportsFirstFrameTimestamp(binary)}, nil
+	help := helpText(binary)
+	return &Recorder{
+		config:            config,
+		binary:            binary,
+		firstFrameSupport: strings.Contains(help, "-write-first-frame-ts"),
+		replayIPCSupport:  strings.Contains(help, "-ipc "),
+		videoCodecs:       supportedVideoCodecs(binary),
+	}, nil
 }
 
-func supportsFirstFrameTimestamp(binary string) bool {
+func supportedVideoCodecs(binary string) map[string]bool {
+	output, _ := exec.Command(binary, "--info").CombinedOutput()
+	codecs := map[string]bool{}
+	inSection := false
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "section=") {
+			inSection = line == "section=video_codecs"
+			continue
+		}
+		if inSection && line != "" {
+			codecs[line] = true
+		}
+	}
+	return codecs
+}
+
+func resolveCodec(requested string, supported map[string]bool) string {
+	if len(supported) == 0 || supported[requested] {
+		return requested
+	}
+	for _, codec := range []string{"vp9", "vp8", "h264", "hevc", "av1", "h264_software"} {
+		if supported[codec] {
+			return codec
+		}
+	}
+	return requested
+}
+
+func helpText(binary string) string {
 	output, _ := exec.Command(binary, "--help").CombinedOutput()
-	return strings.Contains(string(output), "-write-first-frame-ts")
+	return string(output)
 }
 
 func (r *Recorder) Start() (State, error) {
@@ -135,47 +198,89 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		r.mu.Unlock()
 		return state, ErrAlreadyRecording
 	}
-	config := applyOptions(r.config, options)
+	if r.countdown != nil {
+		state := r.stateLocked(time.Now())
+		r.mu.Unlock()
+		return state, ErrCountingDown
+	}
+	config := applyOptions(applyOptions(r.config, r.profile), options)
 	if err := validateConfig(config); err != nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
 		return state, err
 	}
+	if r.replay != nil {
+		r.mu.Unlock()
+		if err := r.stopReplayForRecording(); err != nil {
+			return r.State(), err
+		}
+		return r.StartWithOptions(options)
+	}
+	if config.StartDelay > 0 {
+		pending := &countdown{config: config, startAt: time.Now().Add(time.Duration(config.StartDelay * float64(time.Second)))}
+		pending.timer = time.AfterFunc(time.Until(pending.startAt), func() { r.finishCountdown(pending) })
+		r.countdown = pending
+		r.lastError = ""
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+		return state, nil
+	}
+	return r.launchLocked(config)
+}
+
+func (r *Recorder) finishCountdown(pending *countdown) {
+	r.mu.Lock()
+	if r.countdown != pending {
+		r.mu.Unlock()
+		return
+	}
+	r.countdown = nil
+	if r.cmd != nil {
+		r.mu.Unlock()
+		return
+	}
+	if _, err := r.launchLocked(pending.config); err != nil {
+		r.mu.Lock()
+		r.lastError = err.Error()
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+	}
+}
+
+func (r *Recorder) cancelCountdownLocked() bool {
+	if r.countdown == nil {
+		return false
+	}
+	r.countdown.timer.Stop()
+	r.countdown = nil
+	return true
+}
+
+func (r *Recorder) launchLocked(config Config) (State, error) {
 	if err := os.MkdirAll(config.OutputDirectory, 0o755); err != nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
 		return state, fmt.Errorf("create output directory: %w", err)
 	}
 
+	config.Codec = resolveCodec(config.Codec, r.videoCodecs)
+
 	now := time.Now()
-	output := filepath.Join(config.OutputDirectory, now.Format("2006-01-02_15-04-05.000")+".mp4")
-	args := []string{
-		"-w", config.Capture,
-		"-f", strconv.Itoa(config.FPS),
-		"-k", config.Codec,
-		"-q", config.Quality,
-		"-cursor", yesNo(config.Cursor),
-	}
-	if config.Capture == CaptureRegion {
-		args = append(args, "-region", strings.TrimSpace(config.Region))
-	}
-	if config.Capture == CapturePortal {
-		args = append(args,
-			"-restore-portal-session", yesNo(config.RestorePortalSession),
-			"-portal-session-token-filepath", portalTokenPath())
-	}
+	output := filepath.Join(config.OutputDirectory, now.Format("2006-01-02_15-04-05.000")+"."+containerFor(config.Codec))
+	args := captureArguments(config)
 	if r.firstFrameSupport {
 		args = append(args, "-write-first-frame-ts", "yes")
 	}
-	if strings.TrimSpace(config.Audio) != "" {
-		args = append(args, "-a", config.Audio)
-	}
-	args = append(args, "-o", output)
+	args = append(args, "-c", containerFor(config.Codec), "-o", output)
 
-	r.stderr.Reset()
+	r.stderr = &tailBuffer{}
 	cmd := exec.Command(r.binary, args...)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = &r.stderr
+	cmd.Stderr = r.stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		r.lastError = err.Error()
@@ -210,12 +315,44 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 	return state, nil
 }
 
+func captureArguments(config Config) []string {
+	args := []string{
+		"-w", config.Capture,
+		"-f", strconv.Itoa(config.FPS),
+		"-k", config.Codec,
+		"-q", config.Quality,
+		"-cursor", yesNo(config.Cursor),
+		"-v", "no",
+	}
+	if config.Capture == CaptureRegion {
+		args = append(args, "-region", strings.TrimSpace(config.Region))
+	}
+	if config.Capture == CapturePortal {
+		args = append(args,
+			"-restore-portal-session", yesNo(config.RestorePortalSession),
+			"-portal-session-token-filepath", portalTokenPath())
+	}
+	if strings.TrimSpace(config.Audio) != "" {
+		args = append(args, "-a", config.Audio)
+		if containerFor(config.Codec) == "webm" {
+			args = append(args, "-ac", "opus")
+		}
+	}
+	return args
+}
+
 func validateConfig(config Config) error {
 	if strings.TrimSpace(config.OutputDirectory) == "" {
 		return errors.New("output directory must not be empty")
 	}
 	if strings.TrimSpace(config.Capture) == "" {
 		return errors.New("capture source must not be empty")
+	}
+	if config.StartDelay < 0 || config.StartDelay > 60 {
+		return fmt.Errorf("start delay must be between 0 and 60 seconds, got %g", config.StartDelay)
+	}
+	if config.ReplaySeconds != 0 && (config.ReplaySeconds < MinReplaySeconds || config.ReplaySeconds > MaxReplaySeconds) {
+		return fmt.Errorf("replay length must be between %d and %d seconds, got %d", MinReplaySeconds, MaxReplaySeconds, config.ReplaySeconds)
 	}
 	if config.FPS < 1 || config.FPS > 1000 {
 		return fmt.Errorf("fps must be between 1 and 1000, got %d", config.FPS)
@@ -271,6 +408,12 @@ func applyOptions(config Config, options StartOptions) Config {
 	}
 	if options.KeystrokeHold != nil && *options.KeystrokeHold > 0 {
 		config.KeystrokeHold = *options.KeystrokeHold
+	}
+	if options.StartDelay != nil {
+		config.StartDelay = *options.StartDelay
+	}
+	if options.ReplaySeconds != 0 {
+		config.ReplaySeconds = options.ReplaySeconds
 	}
 	return config
 }
@@ -343,6 +486,13 @@ func (r *Recorder) Discard(ctx context.Context) (State, error) {
 
 func (r *Recorder) finish(ctx context.Context, discard bool) (State, error) {
 	r.mu.Lock()
+	if r.cmd == nil && r.cancelCountdownLocked() {
+		state := r.stateLocked(time.Now())
+		listener := r.stateListener
+		r.mu.Unlock()
+		notify(listener, state)
+		return state, nil
+	}
 	if r.cmd == nil {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
@@ -570,6 +720,16 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		KeystrokeHold:      r.keystrokeHold,
 		Selecting:          r.selectCmd != nil,
 		SelectionReady:     r.selectionReady,
+		ReplaySaves:        r.replaySaves,
+	}
+	if r.replay != nil {
+		state.Replay = true
+		state.ReplaySeconds = r.replay.seconds
+		state.ReplaySaving = r.replay.save != nil
+	}
+	if r.countdown != nil {
+		state.StartingAt = r.countdown.startAt.Format(time.RFC3339Nano)
+		state.CountdownMS = max(1, r.countdown.startAt.Sub(now).Milliseconds())
 	}
 	if r.cmd != nil {
 		pausedFor := r.pausedFor
@@ -580,7 +740,9 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		state.OutputFile = r.output
 		state.PID = r.cmd.Process.Pid
 		if !r.awaitingFirstFrame {
-			state.DurationSeconds = max(0, int64((now.Sub(r.startedAt)-pausedFor)/time.Second))
+			elapsed := max(0, now.Sub(r.startedAt)-pausedFor)
+			state.DurationSeconds = int64(elapsed / time.Second)
+			state.ElapsedMS = elapsed.Milliseconds()
 		}
 	}
 	return state
@@ -592,6 +754,13 @@ func signalProcessGroup(pid int, signal syscall.Signal) error {
 		return nil
 	}
 	return err
+}
+
+func containerFor(codec string) string {
+	if codec == "vp8" || codec == "vp9" {
+		return "webm"
+	}
+	return "mp4"
 }
 
 func yesNo(value bool) string {

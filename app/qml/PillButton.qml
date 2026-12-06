@@ -9,6 +9,7 @@ Rectangle {
     property string label: ""
     property color accent: Theme.ink
     property bool active: false
+    property bool showsToolTip: true
 
     signal activated()
 
@@ -51,7 +52,7 @@ Rectangle {
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     TapHandler { onTapped: button.activated() }
 
-    ToolTip.visible: hover.hovered && hint.length > 0
+    ToolTip.visible: showsToolTip && hover.hovered && hint.length > 0
     ToolTip.text: hint
     ToolTip.delay: 400
 

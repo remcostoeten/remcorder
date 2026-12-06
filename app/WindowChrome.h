@@ -53,6 +53,12 @@ public:
 
     Q_INVOKABLE bool isPinned(QQuickWindow *window) const;
 
+    /**
+     * Moves an overlay to the screen the reference window is on. Takes effect
+     * the next time the overlay is shown.
+     */
+    Q_INVOKABLE void followScreen(QQuickWindow *overlay, QQuickWindow *reference);
+
     Q_INVOKABLE void startMove(QQuickWindow *window);
 
     Q_INVOKABLE void startResize(QQuickWindow *window, int edges);
@@ -66,6 +72,23 @@ public:
      * to be part of the region.
      */
     Q_INVOKABLE void setInputRects(QQuickWindow *window, const QVariantList &rects);
+
+    /**
+     * Lets pointer input through the given rectangles (each a Qt.rect in
+     * window coordinates) to whatever is underneath, keeping the rest of the
+     * window interactive. An empty list restores full input.
+     */
+    Q_INVOKABLE void setInputHoles(QQuickWindow *window, const QVariantList &rects);
+
+    /**
+     * The window's rectangle in virtual desktop coordinates. Pinned windows
+     * have no meaningful QWindow geometry on Wayland, so theirs is derived from
+     * the screen, anchors and margins instead.
+     */
+    Q_INVOKABLE QRectF overlayRect(QQuickWindow *window) const;
+
+signals:
+    void overlayMoved(QQuickWindow *window);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
