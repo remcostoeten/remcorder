@@ -69,7 +69,7 @@ CONTROL PLANE
   The socket accepts these actions.
     status | start | stop | discard | keystrokes | toggle | pause | resume |
     toggle-pause | prepare-selection | cancel-selection | rename | configure |
-    subscribe
+    replay-start | replay-stop | save-replay | subscribe
   Send {"action":"subscribe"} to open a stream of newline-delimited JSON events.
   The daemon sends the current state and latest keystrokes in that order, then
   sends an event each time the recorder or keystroke monitor publishes a change.

@@ -39,6 +39,27 @@ are generated in memory and played through the default output device, so they do
 not depend on the system bell being enabled. Toggling the setting on plays a
 sample ping.
 
+## Instant replay
+
+Instant replay keeps the last few seconds of your screen in memory, so you can
+save something that already happened, like a bug that showed up once. Turn it on
+under **Recording → Instant replay** or from the tray, and pick 15, 30, 60 or
+120 seconds. It uses the same capture source, audio and quality as a recording.
+
+While it runs, the tray icon shows a red dot and the window shows **Save last
+30s**. Save from there, the tray, the global shortcut or `remcorderctl
+save-replay`. The file lands in the recordings folder and shows in the
+**Recording saved** card like any other recording. The buffer keeps running
+after a save.
+
+Replay and a normal recording do not run at the same time. Starting a recording
+stops the replay buffer without saving it; turn replay on again when the
+recording is done. Picking a portal source for a recording stops it too. The
+buffer lives in RAM, so longer lengths at high quality use more memory.
+
+Instant replay needs a gpu-screen-recorder build with the `-ipc` option, which
+reports the saved file once it is complete.
+
 ## Screen annotations
 
 The native app's **Annotation pen** works while Remcorder is open, including in
@@ -201,6 +222,11 @@ remcorderctl --open-dir stop          # open the recording's folder when it stop
 remcorderctl configure                # show the saved recording profile
 remcorderctl configure -capture portal -fps 30
 remcorderctl start -capture screen    # one recording only; the profile is unchanged
+remcorderctl replay-start             # keep the last 30 seconds in memory
+remcorderctl replay-start -replay-seconds 60
+remcorderctl save-replay              # save the buffer to the recordings folder
+remcorderctl --open save-replay       # save it and open the file
+remcorderctl replay-stop              # stop the buffer without saving
 ```
 
 `configure` changes the saved recording profile that `start` and `toggle` use
@@ -218,14 +244,20 @@ cancels it. `--open`/`--open-dir` only fire on
 `stop`/`toggle` calls that actually end a recording, and use `xdg-open` to launch
 the file or folder in your default application.
 
+`replay-start` takes the same recording options as `start`, plus
+`-replay-seconds` (5 to 600). `configure -replay-seconds 60` saves the length in
+the profile.
+
 `remcorderctl watch` prints newline-delimited JSON. The first two lines give the current recorder state and latest keystroke snapshot. The command then prints changes until you interrupt it or the daemon closes the connection. See the [daemon control protocol](../STACK.txt) for the event format.
 
 ## Global shortcuts
 
-**Recording → Shortcuts → Set up shortcuts** registers two shortcuts through the
-desktop's global shortcuts portal: start or stop recording, and pause or resume.
-The desktop shows a dialog to pick the keys, with Meta+Shift+R and Meta+Shift+P
-suggested. Afterwards the app lists the keys it got; **Change keys** opens the
+**Recording → Shortcuts → Set up shortcuts** registers three shortcuts through
+the desktop's global shortcuts portal: start or stop recording, pause or resume,
+and save instant replay. The desktop shows a dialog to pick the keys, with
+Meta+Shift+R, Meta+Shift+P and Meta+Alt+R suggested. If you set up shortcuts
+before instant replay existed, restart the app to get the third
+one. Afterwards the app lists the keys it got; **Change keys** opens the
 desktop's shortcut settings and **Turn off** removes them. The shortcuts act
 like the record and pause buttons, countdown and portal picker included.
 
@@ -239,6 +271,7 @@ example, in Hyprland:
 ```ini
 bind = SUPER SHIFT, R, exec, remcorderctl toggle
 bind = SUPER SHIFT, P, exec, remcorderctl toggle-pause
+bind = SUPER ALT, R, exec, remcorderctl save-replay
 ```
 
 ## Daemon options

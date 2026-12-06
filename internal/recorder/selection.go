@@ -37,6 +37,13 @@ func (r *Recorder) PrepareSelection() (State, error) {
 		r.mu.Unlock()
 		return state, errors.New("this gpu-screen-recorder build cannot pre-select a capture source")
 	}
+	if r.replay != nil {
+		r.mu.Unlock()
+		if err := r.stopReplayForRecording(); err != nil {
+			return r.State(), err
+		}
+		return r.PrepareSelection()
+	}
 
 	tokenPath := portalTokenPath()
 	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {

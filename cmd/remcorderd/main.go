@@ -45,6 +45,7 @@ func main() {
 		codec      = flag.String("codec", "vp9", "video codec")
 		quality    = flag.String("quality", "very_high", "recording quality")
 		cursor     = flag.Bool("cursor", true, "include the pointer in recordings")
+		replay     = flag.Int("replay-seconds", recorder.DefaultReplaySeconds, "seconds instant replay keeps in memory")
 
 		showKeys  = flag.Bool("keystrokes", false, "publish pressed keys by default; the app can override this per recording")
 		keysHold  = flag.Float64("keystroke-hold", 2.5, "seconds a keystroke stays on screen after the last press")
@@ -76,6 +77,7 @@ func main() {
 		Cursor:          *cursor,
 		Keystrokes:      *showKeys,
 		KeystrokeHold:   *keysHold,
+		ReplaySeconds:   *replay,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -158,6 +160,9 @@ func main() {
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 12*time.Second)
 	if _, err := engine.Stop(stopCtx); err != nil && !errors.Is(err, recorder.ErrNotRecording) {
 		log.Printf("could not finalize active recording: %v", err)
+	}
+	if _, err := engine.StopReplay(stopCtx); err != nil && !errors.Is(err, recorder.ErrReplayInactive) {
+		log.Printf("could not stop instant replay: %v", err)
 	}
 	stopCancel()
 	events.close()
@@ -302,6 +307,16 @@ func handle(conn net.Conn, engine *recorder.Recorder, events *eventHub) {
 		state, err = engine.CancelSelection()
 	case control.ActionRename:
 		state, err = engine.Rename(request.Path)
+	case control.ActionReplayStart:
+		state, err = engine.StartReplay(request.Options)
+	case control.ActionReplayStop:
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		state, err = engine.StopReplay(ctx)
+		cancel()
+	case control.ActionSaveReplay:
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		state, err = engine.SaveReplay(ctx)
+		cancel()
 	default:
 		err = fmt.Errorf("unknown action %q", request.Action)
 		state = engine.State()

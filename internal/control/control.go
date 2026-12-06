@@ -30,12 +30,15 @@ const (
 	ActionRename      Action = "rename"
 	ActionConfigure   Action = "configure"
 	ActionSubscribe   Action = "subscribe"
+	ActionReplayStart Action = "replay-start"
+	ActionReplayStop  Action = "replay-stop"
+	ActionSaveReplay  Action = "save-replay"
 )
 
 func (action Action) Valid() bool {
 	switch action {
 	case ActionStatus, ActionStart, ActionStop, ActionDiscard, ActionKeystrokes, ActionToggle, ActionPause, ActionResume, ActionTogglePause,
-		ActionPrepare, ActionCancelPrep, ActionRename, ActionConfigure:
+		ActionPrepare, ActionCancelPrep, ActionRename, ActionConfigure, ActionReplayStart, ActionReplayStop, ActionSaveReplay:
 		return true
 	case ActionSubscribe:
 		return true

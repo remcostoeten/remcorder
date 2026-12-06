@@ -48,6 +48,7 @@ type Config struct {
 	Keystrokes           bool
 	KeystrokeHold        float64
 	StartDelay           float64
+	ReplaySeconds        int
 }
 
 type StartOptions struct {
@@ -63,6 +64,7 @@ type StartOptions struct {
 	Keystrokes           *bool    `json:"keystrokes,omitempty"`
 	KeystrokeHold        *float64 `json:"keystroke_hold,omitempty"`
 	StartDelay           *float64 `json:"start_delay,omitempty"`
+	ReplaySeconds        int      `json:"replay_seconds,omitempty"`
 }
 
 type State struct {
@@ -83,6 +85,10 @@ type State struct {
 	SelectionReady     bool    `json:"selection_ready"`
 	StartingAt         string  `json:"starting_at,omitempty"`
 	CountdownMS        int64   `json:"countdown_ms,omitempty"`
+	Replay             bool    `json:"replay"`
+	ReplaySeconds      int     `json:"replay_seconds,omitempty"`
+	ReplaySaving       bool    `json:"replay_saving"`
+	ReplaySaves        int     `json:"replay_saves"`
 }
 
 type countdown struct {
@@ -119,6 +125,12 @@ type Recorder struct {
 	profile            StartOptions
 	profilePath        string
 	countdown          *countdown
+	replay             *replayBuffer
+	replaySaves        int
+	replayIPCSupport   bool
+	stateRevision      uint64
+	publishMu          sync.Mutex
+	publishedRevision  uint64
 }
 
 func New(config Config) (*Recorder, error) {
@@ -130,10 +142,12 @@ func New(config Config) (*Recorder, error) {
 	if err != nil {
 		return nil, errors.New("gpu-screen-recorder was not found in PATH")
 	}
+	help := helpText(binary)
 	return &Recorder{
 		config:            config,
 		binary:            binary,
-		firstFrameSupport: supportsFirstFrameTimestamp(binary),
+		firstFrameSupport: strings.Contains(help, "-write-first-frame-ts"),
+		replayIPCSupport:  strings.Contains(help, "-ipc "),
 		videoCodecs:       supportedVideoCodecs(binary),
 	}, nil
 }
@@ -167,9 +181,9 @@ func resolveCodec(requested string, supported map[string]bool) string {
 	return requested
 }
 
-func supportsFirstFrameTimestamp(binary string) bool {
+func helpText(binary string) string {
 	output, _ := exec.Command(binary, "--help").CombinedOutput()
-	return strings.Contains(string(output), "-write-first-frame-ts")
+	return string(output)
 }
 
 func (r *Recorder) Start() (State, error) {
@@ -194,6 +208,13 @@ func (r *Recorder) StartWithOptions(options StartOptions) (State, error) {
 		state := r.stateLocked(time.Now())
 		r.mu.Unlock()
 		return state, err
+	}
+	if r.replay != nil {
+		r.mu.Unlock()
+		if err := r.stopReplayForRecording(); err != nil {
+			return r.State(), err
+		}
+		return r.StartWithOptions(options)
 	}
 	if config.StartDelay > 0 {
 		pending := &countdown{config: config, startAt: time.Now().Add(time.Duration(config.StartDelay * float64(time.Second)))}
@@ -250,30 +271,9 @@ func (r *Recorder) launchLocked(config Config) (State, error) {
 
 	now := time.Now()
 	output := filepath.Join(config.OutputDirectory, now.Format("2006-01-02_15-04-05.000")+"."+containerFor(config.Codec))
-	args := []string{
-		"-w", config.Capture,
-		"-f", strconv.Itoa(config.FPS),
-		"-k", config.Codec,
-		"-q", config.Quality,
-		"-cursor", yesNo(config.Cursor),
-		"-v", "no",
-	}
-	if config.Capture == CaptureRegion {
-		args = append(args, "-region", strings.TrimSpace(config.Region))
-	}
-	if config.Capture == CapturePortal {
-		args = append(args,
-			"-restore-portal-session", yesNo(config.RestorePortalSession),
-			"-portal-session-token-filepath", portalTokenPath())
-	}
+	args := captureArguments(config)
 	if r.firstFrameSupport {
 		args = append(args, "-write-first-frame-ts", "yes")
-	}
-	if strings.TrimSpace(config.Audio) != "" {
-		args = append(args, "-a", config.Audio)
-		if containerFor(config.Codec) == "webm" {
-			args = append(args, "-ac", "opus")
-		}
 	}
 	args = append(args, "-c", containerFor(config.Codec), "-o", output)
 
@@ -315,6 +315,32 @@ func (r *Recorder) launchLocked(config Config) (State, error) {
 	return state, nil
 }
 
+func captureArguments(config Config) []string {
+	args := []string{
+		"-w", config.Capture,
+		"-f", strconv.Itoa(config.FPS),
+		"-k", config.Codec,
+		"-q", config.Quality,
+		"-cursor", yesNo(config.Cursor),
+		"-v", "no",
+	}
+	if config.Capture == CaptureRegion {
+		args = append(args, "-region", strings.TrimSpace(config.Region))
+	}
+	if config.Capture == CapturePortal {
+		args = append(args,
+			"-restore-portal-session", yesNo(config.RestorePortalSession),
+			"-portal-session-token-filepath", portalTokenPath())
+	}
+	if strings.TrimSpace(config.Audio) != "" {
+		args = append(args, "-a", config.Audio)
+		if containerFor(config.Codec) == "webm" {
+			args = append(args, "-ac", "opus")
+		}
+	}
+	return args
+}
+
 func validateConfig(config Config) error {
 	if strings.TrimSpace(config.OutputDirectory) == "" {
 		return errors.New("output directory must not be empty")
@@ -324,6 +350,9 @@ func validateConfig(config Config) error {
 	}
 	if config.StartDelay < 0 || config.StartDelay > 60 {
 		return fmt.Errorf("start delay must be between 0 and 60 seconds, got %g", config.StartDelay)
+	}
+	if config.ReplaySeconds != 0 && (config.ReplaySeconds < MinReplaySeconds || config.ReplaySeconds > MaxReplaySeconds) {
+		return fmt.Errorf("replay length must be between %d and %d seconds, got %d", MinReplaySeconds, MaxReplaySeconds, config.ReplaySeconds)
 	}
 	if config.FPS < 1 || config.FPS > 1000 {
 		return fmt.Errorf("fps must be between 1 and 1000, got %d", config.FPS)
@@ -382,6 +411,9 @@ func applyOptions(config Config, options StartOptions) Config {
 	}
 	if options.StartDelay != nil {
 		config.StartDelay = *options.StartDelay
+	}
+	if options.ReplaySeconds != 0 {
+		config.ReplaySeconds = options.ReplaySeconds
 	}
 	return config
 }
@@ -688,6 +720,12 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		KeystrokeHold:      r.keystrokeHold,
 		Selecting:          r.selectCmd != nil,
 		SelectionReady:     r.selectionReady,
+		ReplaySaves:        r.replaySaves,
+	}
+	if r.replay != nil {
+		state.Replay = true
+		state.ReplaySeconds = r.replay.seconds
+		state.ReplaySaving = r.replay.save != nil
 	}
 	if r.countdown != nil {
 		state.StartingAt = r.countdown.startAt.Format(time.RFC3339Nano)

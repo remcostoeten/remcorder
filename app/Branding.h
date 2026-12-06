@@ -1,6 +1,9 @@
 #pragma once
 
+#include <QColor>
 #include <QIcon>
+#include <QPainter>
+#include <QPixmap>
 #include <QString>
 #include <initializer_list>
 
@@ -32,6 +35,24 @@ inline QIcon trayIcon()
         icon.addFile(QStringLiteral(":/branding/tray/remcorder-tray-%1.png").arg(size));
     if (icon.isNull())
         return applicationIcon();
+    return icon;
+}
+
+inline QIcon armedTrayIcon()
+{
+    const QIcon base = trayIcon();
+    QIcon icon;
+    for (int size : {16, 22, 24, 32, 48, 64}) {
+        QPixmap pixmap = base.pixmap(size, size);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const qreal dot = size * 0.42;
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(0xef, 0x44, 0x44));
+        painter.drawEllipse(QRectF(size - dot, size - dot, dot, dot));
+        painter.end();
+        icon.addPixmap(pixmap);
+    }
     return icon;
 }
 
