@@ -355,3 +355,67 @@ func TestResolveCodecFallsBackToSupportedCodec(t *testing.T) {
 		t.Fatalf("resolveCodec(vp9, unknown) = %q, want vp9", got)
 	}
 }
+
+func TestCaptureArgumentsForwardApplicationAudio(t *testing.T) {
+	tests := []struct {
+		name  string
+		audio string
+		want  string
+	}{
+		{name: "one application", audio: "app:firefox", want: "app:firefox"},
+		{name: "every application except one", audio: "app-inverse:discord", want: "app-inverse:discord"},
+		{name: "an application with the microphone", audio: "default_input|app:firefox", want: "default_input|app:firefox"},
+		{name: "spaces and empty sources are dropped", audio: " app:Brave | |default_input ", want: "app:Brave|default_input"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := testRecorder(t.TempDir(), "/bin/false").config
+			config.Audio = test.audio
+			if err := validateConfig(config); err != nil {
+				t.Fatalf("validateConfig() error = %v", err)
+			}
+			arguments := strings.Join(captureArguments(config), "\n") + "\n"
+			if !strings.Contains(arguments, "-a\n"+test.want+"\n") {
+				t.Fatalf("arguments = %q, want -a %q", arguments, test.want)
+			}
+		})
+	}
+}
+
+func TestCaptureArgumentsSkipBlankAudio(t *testing.T) {
+	config := testRecorder(t.TempDir(), "/bin/false").config
+	config.Audio = " | "
+	for _, argument := range captureArguments(config) {
+		if argument == "-a" {
+			t.Fatalf("blank audio %q produced an -a argument", config.Audio)
+		}
+	}
+}
+
+func TestApplicationAudioNeedsAName(t *testing.T) {
+	for _, audio := range []string{"app:", "default_input|app-inverse: ", "app:firefox|app-inverse:discord"} {
+		config := testRecorder(t.TempDir(), "/bin/false").config
+		config.Audio = audio
+		if err := validateConfig(config); err == nil {
+			t.Fatalf("validateConfig() accepted %q", audio)
+		}
+	}
+}
+
+func TestApplicationAudioAddsTheSource(t *testing.T) {
+	tests := []struct {
+		audio       string
+		application string
+		except      bool
+		want        string
+	}{
+		{audio: "", application: "firefox", want: "app:firefox"},
+		{audio: "default_input", application: " mpv ", want: "default_input|app:mpv"},
+		{audio: "default_input|", application: "discord", except: true, want: "default_input|app-inverse:discord"},
+	}
+	for _, test := range tests {
+		if got := ApplicationAudio(test.audio, test.application, test.except); got != test.want {
+			t.Fatalf("ApplicationAudio(%q, %q, %v) = %q, want %q", test.audio, test.application, test.except, got, test.want)
+		}
+	}
+}

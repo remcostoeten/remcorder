@@ -266,6 +266,11 @@ RecorderBackend::~RecorderBackend()
     if (m_clickHighlightActive)
         armClickEffect(false);
     stopMicMonitor();
+    if (m_audioApplicationsProcess) {
+        m_audioApplicationsProcess->disconnect(this);
+        m_audioApplicationsProcess->kill();
+        m_audioApplicationsProcess->waitForFinished(500);
+    }
     if (m_cueSink)
         m_cueSink->stop();
     if (m_trimProcess && m_trimProcess->state() != QProcess::NotRunning) {
@@ -395,6 +400,83 @@ void RecorderBackend::setInputDevice(const QString &value)
         startMicMonitor();
     }
     loadMicGain();
+}
+
+void RecorderBackend::setApplicationAudioMode(const QString &value)
+{
+    static const QStringList modes{QStringLiteral("all"), QStringLiteral("only"), QStringLiteral("except")};
+    if (!modes.contains(value) || value == m_applicationAudioMode)
+        return;
+    m_applicationAudioMode = value;
+    saveSetting(QStringLiteral("applicationAudioMode"), value);
+    emit settingsChanged();
+}
+
+void RecorderBackend::setApplicationAudioName(const QString &value)
+{
+    const QString name = value.trimmed();
+    if (name.isEmpty() || name == m_applicationAudioName)
+        return;
+    m_applicationAudioName = name;
+    saveSetting(QStringLiteral("applicationAudioName"), name);
+    emit settingsChanged();
+    emit audioApplicationsChanged();
+}
+
+QVariantList RecorderBackend::audioApplications() const
+{
+    QVariantList result;
+    for (const QString &name : m_audioApplications) {
+        const bool selected = name.compare(m_applicationAudioName, Qt::CaseInsensitive) == 0;
+        result.append(QVariantMap{
+            {QStringLiteral("value"), selected ? m_applicationAudioName : name},
+            {QStringLiteral("name"), name},
+        });
+    }
+    if (!m_applicationAudioName.isEmpty()
+        && !m_audioApplications.contains(m_applicationAudioName, Qt::CaseInsensitive)) {
+        result.prepend(QVariantMap{
+            {QStringLiteral("value"), m_applicationAudioName},
+            {QStringLiteral("name"), QStringLiteral("%1 (not playing)").arg(m_applicationAudioName)},
+        });
+    }
+    return result;
+}
+
+void RecorderBackend::refreshAudioApplications()
+{
+    if (m_audioApplicationsProcess)
+        return;
+    auto *process = new QProcess(this);
+    m_audioApplicationsProcess = process;
+    const auto finish = [this, process](bool succeeded) {
+        if (m_audioApplicationsProcess != process)
+            return;
+        m_audioApplicationsProcess = nullptr;
+        process->deleteLater();
+        if (succeeded) {
+            QStringList names;
+            const QStringList lines = QString::fromUtf8(process->readAllStandardOutput())
+                                          .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            for (const QString &line : lines) {
+                const QString name = line.trimmed();
+                if (!name.isEmpty() && !names.contains(name, Qt::CaseInsensitive))
+                    names << name;
+            }
+            m_audioApplications = names;
+        }
+        emit audioApplicationsChanged();
+    };
+    connect(process, &QProcess::finished, this, [finish](int exitCode, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit && exitCode == 0);
+    });
+    connect(process, &QProcess::errorOccurred, this, [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finish(false);
+    });
+    QTimer::singleShot(3000, process, [process] { process->kill(); });
+    process->start(QStringLiteral("gpu-screen-recorder"), {QStringLiteral("--list-application-audio")});
+    emit audioApplicationsChanged();
 }
 
 void RecorderBackend::setQualityPreset(const QString &value)
@@ -886,8 +968,15 @@ void RecorderBackend::cancelCountdown()
 QJsonObject RecorderBackend::recordingOptions() const
 {
     QStringList audio;
-    if (m_desktopAudioEnabled)
+    if (m_desktopAudioEnabled && m_applicationAudioMode != QStringLiteral("all")
+        && !m_applicationAudioName.isEmpty()) {
+        const QString prefix = m_applicationAudioMode == QStringLiteral("except")
+            ? QStringLiteral("app-inverse:")
+            : QStringLiteral("app:");
+        audio << prefix + m_applicationAudioName;
+    } else if (m_desktopAudioEnabled) {
         audio << m_outputDevice;
+    }
     if (m_microphoneEnabled)
         audio << m_inputDevice;
 
@@ -1991,6 +2080,10 @@ void RecorderBackend::loadSettings()
     m_microphoneEnabled = settings.value(QStringLiteral("microphoneEnabled"), false).toBool();
     m_outputDevice = settings.value(QStringLiteral("outputDevice"), QStringLiteral("default_output")).toString();
     m_inputDevice = settings.value(QStringLiteral("inputDevice"), QStringLiteral("default_input")).toString();
+    m_applicationAudioMode = settings.value(QStringLiteral("applicationAudioMode"), QStringLiteral("all")).toString();
+    if (m_applicationAudioMode != QStringLiteral("only") && m_applicationAudioMode != QStringLiteral("except"))
+        m_applicationAudioMode = QStringLiteral("all");
+    m_applicationAudioName = settings.value(QStringLiteral("applicationAudioName")).toString().trimmed();
     m_qualityPreset = settings.value(QStringLiteral("qualityPreset"), QStringLiteral("balanced")).toString();
     m_captureCursor = settings.value(QStringLiteral("captureCursor"), true).toBool();
     m_lastTrimmedOutputFile = settings.value(

@@ -176,3 +176,54 @@ func TestLoadProfileHandlesMissingAndCorruptFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigurePersistsApplicationAudio(t *testing.T) {
+	tempDirectory := t.TempDir()
+	path := filepath.Join(tempDirectory, "profile.json")
+	engine := testRecorder(tempDirectory, "/bin/false")
+	if err := engine.LoadProfile(path); err != nil {
+		t.Fatalf("LoadProfile() error = %v", err)
+	}
+
+	application := "default_input|app:firefox"
+	if _, _, err := engine.Configure(StartOptions{Audio: &application}); err != nil {
+		t.Fatalf("Configure() error = %v", err)
+	}
+	if _, _, err := engine.Configure(StartOptions{FPS: 30}); err != nil {
+		t.Fatalf("Configure() error = %v", err)
+	}
+	missingName := "app:"
+	if _, _, err := engine.Configure(StartOptions{Audio: &missingName}); err == nil {
+		t.Fatal("Configure() accepted an application source without a name")
+	}
+
+	reloaded := testRecorder(tempDirectory, "/bin/false")
+	if err := reloaded.LoadProfile(path); err != nil {
+		t.Fatalf("LoadProfile() error = %v", err)
+	}
+	profile := reloaded.Profile()
+	if profile.Audio == nil || *profile.Audio != application || profile.FPS != 30 {
+		t.Fatalf("reloaded profile = %#v, want audio %q", profile, application)
+	}
+
+	except := "app-inverse:discord"
+	merged, _, err := reloaded.Configure(StartOptions{Audio: &except})
+	if err != nil {
+		t.Fatalf("Configure() error = %v", err)
+	}
+	if merged.Audio == nil || *merged.Audio != except || merged.FPS != 30 {
+		t.Fatalf("merged profile = %#v, want audio %q", merged, except)
+	}
+}
+
+func TestLoadProfileRejectsApplicationAudioWithoutAName(t *testing.T) {
+	tempDirectory := t.TempDir()
+	path := filepath.Join(tempDirectory, "profile.json")
+	if err := os.WriteFile(path, []byte(`{"audio":"app-inverse:"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engine := testRecorder(tempDirectory, "/bin/false")
+	if err := engine.LoadProfile(path); err == nil {
+		t.Fatal("LoadProfile() accepted an application source without a name")
+	}
+}
