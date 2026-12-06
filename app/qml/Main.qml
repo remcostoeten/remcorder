@@ -500,6 +500,29 @@ ApplicationWindow {
             onClicked: backend.recording ? backend.stopRecording() : backend.startRecording()
         }
 
+        RowLayout {
+            Layout.fillWidth: true
+            visible: backend.replayArmed && !root.live
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                text: "Instant replay on · recording turns it off"
+                color: Theme.inkFaint
+                font.family: Theme.sans
+                font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+            GhostButton {
+                implicitHeight: 30
+                glyph: "clock"
+                text: backend.replaySaving ? "Saving…" : "Save last " + backend.replaySeconds + "s"
+                enabled: !backend.replaySaving
+                Accessible.name: "Save the last " + backend.replaySeconds + " seconds"
+                onClicked: backend.saveReplay()
+            }
+        }
+
         SavedRecordingCard {
             Layout.fillWidth: true
             visible: !root.live
@@ -1371,6 +1394,55 @@ ApplicationWindow {
 
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 9
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Instant replay"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Keeps the last seconds in memory to save on demand. Starting a recording turns it off."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.replayArmed
+                    enabled: backend.serviceAvailable && !root.live
+                    onToggled: {
+                        backend.setReplayArmed(checked)
+                        checked = Qt.binding(() => backend.replayArmed)
+                    }
+                }
+            }
+
+            Segmented {
+                Layout.fillWidth: true
+                implicitHeight: 32
+                options: [
+                    { value: "15", label: "15s" },
+                    { value: "30", label: "30s" },
+                    { value: "60", label: "60s" },
+                    { value: "120", label: "120s" }
+                ]
+                current: String(backend.replaySeconds)
+                onPicked: value => backend.replaySeconds = parseInt(value)
+            }
+
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }
+
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 1
@@ -1388,7 +1460,7 @@ ApplicationWindow {
                         ? "Bind `remcorderctl toggle` (or pause / stop) to a compositor shortcut to control recordings from anywhere."
                         : backend.shortcutsBound
                             ? "Work anywhere while Remcorder runs, also from the tray."
-                            : "Record and pause from anywhere. Your desktop asks which keys to use."
+                            : "Record, pause and save replays from anywhere. Your desktop asks which keys to use."
                     color: Theme.inkFaint
                     font.family: Theme.sans
                     font.pixelSize: 11

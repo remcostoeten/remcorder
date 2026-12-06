@@ -102,6 +102,9 @@ func mergeOptions(base, update StartOptions) StartOptions {
 	if update.StartDelay != nil {
 		base.StartDelay = update.StartDelay
 	}
+	if update.ReplaySeconds != 0 {
+		base.ReplaySeconds = update.ReplaySeconds
+	}
 	return base
 }
 

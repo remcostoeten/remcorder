@@ -86,6 +86,9 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool copyOnStop READ copyOnStop WRITE setCopyOnStop NOTIFY settingsChanged)
     Q_PROPERTY(QStringList mutingRecordings READ mutingRecordings NOTIFY muteStateChanged)
     Q_PROPERTY(QVariantMap audioTracks READ audioTracks NOTIFY audioTracksChanged)
+    Q_PROPERTY(bool replayArmed READ replayArmed NOTIFY stateChanged)
+    Q_PROPERTY(bool replaySaving READ replaySaving NOTIFY stateChanged)
+    Q_PROPERTY(int replaySeconds READ replaySeconds WRITE setReplaySeconds NOTIFY settingsChanged)
 
     Q_PROPERTY(bool micMonitorEnabled READ micMonitorEnabled WRITE setMicMonitorEnabled NOTIFY micMonitorChanged)
     Q_PROPERTY(bool micMonitorActive READ micMonitorActive NOTIFY micMonitorChanged)
@@ -167,6 +170,10 @@ public:
     void setCopyOnStop(bool value);
     QStringList mutingRecordings() const;
     QVariantMap audioTracks() const { return m_audioTracks; }
+    bool replayArmed() const { return m_replayArmed; }
+    bool replaySaving() const { return m_replaySaving; }
+    int replaySeconds() const { return m_replaySeconds; }
+    void setReplaySeconds(int value);
 
     bool micMonitorEnabled() const { return m_micMonitorEnabled; }
     bool micMonitorActive() const { return m_micSource != nullptr; }
@@ -202,6 +209,8 @@ public:
     Q_INVOKABLE void stopRecording();
     Q_INVOKABLE void discardRecording();
     Q_INVOKABLE void togglePause();
+    Q_INVOKABLE void setReplayArmed(bool armed);
+    Q_INVOKABLE void saveReplay();
     Q_INVOKABLE void refreshDevices();
     Q_INVOKABLE void startService();
     Q_INVOKABLE void setUpShortcuts();
@@ -421,6 +430,11 @@ private:
     QVariantMap m_audioTracks;
     RecordingMuter *m_muter = nullptr;
     QString m_renamingRecording;
+    bool m_replayArmed = false;
+    bool m_replaySaving = false;
+    int m_replaySeconds = 30;
+    int m_replaySaves = -1;
+    bool m_replayRestartPending = false;
     QString m_lastNotificationPath;
 
     DaemonClient *m_daemon = nullptr;
@@ -459,6 +473,10 @@ private:
     QAction *m_stopAction = nullptr;
     QAction *m_discardAction = nullptr;
     QAction *m_keystrokesAction = nullptr;
+    QAction *m_replayAction = nullptr;
+    QAction *m_saveReplayAction = nullptr;
+    QMenu *m_replayLengthMenu = nullptr;
+    bool m_trayShowsReplay = false;
     QAction *m_openAction = nullptr;
     QAction *m_revealAction = nullptr;
     QAction *m_openTrimAction = nullptr;

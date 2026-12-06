@@ -21,6 +21,7 @@ Recording runs in a background service, so closing the window doesn't stop it. T
 - Record a monitor, a region or a window through the desktop portal.
 - Capture desktop audio and your microphone, with a live input meter and gain control.
 - Pause and resume from the app, the tray, the recording pill or a keyboard shortcut.
+- Keep the last 15 to 120 seconds in memory with instant replay and save them when something happens.
 - Show keystrokes, draw on screen or add a floating webcam bubble.
 - Trim a video into a separate copy. Drop a file on the window, choose **Edit video**, or use **Open with** in your file manager.
 - Lower the volume of the copy or mute it. The waveform shows under the preview.
@@ -73,13 +74,14 @@ On Fedora the script offers a COPR for `gpu-screen-recorder`. On Debian and Ubun
 
 ## Keyboard shortcuts and scripts
 
-On KDE Plasma, Hyprland and other desktops with the global shortcuts portal, open **Recording → Shortcuts** in the app and press **Set up shortcuts**. Your desktop asks which keys to use, Meta+Shift+R and Meta+Shift+P by default. They work while the app runs, also from the tray, so turn on **Start at login** there as well.
+On KDE Plasma, Hyprland and other desktops with the global shortcuts portal, open **Recording → Shortcuts** in the app and press **Set up shortcuts**. Your desktop asks which keys to use, Meta+Shift+R, Meta+Shift+P and Meta+Alt+R (save instant replay) by default. They work while the app runs, also from the tray, so turn on **Start at login** there as well.
 
 Without the portal, bind these commands in your desktop or compositor settings:
 
 ```sh
 remcorderctl toggle
 remcorderctl toggle-pause
+remcorderctl save-replay
 ```
 
 In Hyprland, for example:
@@ -87,6 +89,7 @@ In Hyprland, for example:
 ```ini
 bind = SUPER SHIFT, R, exec, remcorderctl toggle
 bind = SUPER SHIFT, P, exec, remcorderctl toggle-pause
+bind = SUPER ALT, R, exec, remcorderctl save-replay
 ```
 
 A shortcut records with the settings you chose in the app: capture source, region, audio, quality and keystrokes. The app saves them in the daemon whenever you change one.
@@ -98,6 +101,8 @@ remcorderctl --delay 3s start
 remcorderctl --open-dir stop
 remcorderctl --json status
 remcorderctl configure -fps 30 -quality high
+remcorderctl replay-start -replay-seconds 60
+remcorderctl replay-stop
 remcorderctl watch
 remcorder --trim /path/to/video.mp4
 ```

@@ -35,8 +35,9 @@ func main() {
 	audio := flag.String("audio", "", "audio sources joined by |; an empty value records no audio")
 	codec := flag.String("codec", "", "video codec")
 	quality := flag.String("quality", "", "recording quality")
+	replaySeconds := flag.Int("replay-seconds", 0, "seconds instant replay keeps, for configure or replay-start")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|configure|rename <new-name>|watch> [options]\n\n", os.Args[0])
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s [options] <status|start|stop|discard|toggle|pause|resume|toggle-pause|prepare-selection|cancel-selection|configure|rename <new-name>|replay-start|replay-stop|save-replay|watch> [options]\n\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -52,7 +53,7 @@ func main() {
 		action = control.ActionSubscribe
 	}
 	if !action.Valid() {
-		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, configure, rename, or watch)", action))
+		exitError(fmt.Errorf("unknown command %q (expected status, start, stop, discard, toggle, pause, resume, toggle-pause, prepare-selection, cancel-selection, configure, rename, replay-start, replay-stop, save-replay, or watch)", action))
 	}
 	renameTarget := ""
 	if action == control.ActionRename {
@@ -66,6 +67,7 @@ func main() {
 	}
 
 	var options recorder.StartOptions
+	replaySecondsSet := false
 	flag.Visit(func(set *flag.Flag) {
 		switch set.Name {
 		case "capture":
@@ -83,11 +85,20 @@ func main() {
 		case "delay":
 			seconds := delay.Seconds()
 			options.StartDelay = &seconds
+		case "replay-seconds":
+			replaySecondsSet = true
+			options.ReplaySeconds = *replaySeconds
 		}
 	})
+	if replaySecondsSet && action != control.ActionConfigure && action != control.ActionReplayStart {
+		exitError(fmt.Errorf("-replay-seconds only applies to configure and replay-start, not %s", action))
+	}
+	if replaySecondsSet && (*replaySeconds < recorder.MinReplaySeconds || *replaySeconds > recorder.MaxReplaySeconds) {
+		exitError(fmt.Errorf("-replay-seconds must be between %d and %d, got %d", recorder.MinReplaySeconds, recorder.MaxReplaySeconds, *replaySeconds))
+	}
 	if options != (recorder.StartOptions{}) && action != control.ActionConfigure &&
-		action != control.ActionStart && action != control.ActionToggle {
-		exitError(fmt.Errorf("recording options only apply to configure, start and toggle, not %s", action))
+		action != control.ActionStart && action != control.ActionToggle && action != control.ActionReplayStart {
+		exitError(fmt.Errorf("recording options only apply to configure, start, toggle and replay-start, not %s", action))
 	}
 
 	if action == control.ActionSubscribe {
@@ -110,12 +121,14 @@ func main() {
 		}
 	} else if action == control.ActionConfigure {
 		printProfile(response)
+	} else if action == control.ActionSaveReplay && response.OK {
+		fmt.Printf("replay saved: %s\n", response.State.LastOutputFile)
 	} else {
 		printHuman(response)
 	}
 
-	if (action == control.ActionStop || action == control.ActionToggle) &&
-		response.OK && !response.State.Recording && response.State.LastOutputFile != "" {
+	finished := action == control.ActionStop || action == control.ActionToggle || action == control.ActionSaveReplay
+	if finished && response.OK && !response.State.Recording && response.State.LastOutputFile != "" {
 		if *openFile {
 			openPath(response.State.LastOutputFile)
 		}
@@ -189,11 +202,15 @@ func printHuman(response control.Response) {
 		return
 	}
 
+	idle := "idle"
+	if state.Replay {
+		idle = fmt.Sprintf("instant replay armed (last %ds)", state.ReplaySeconds)
+	}
 	if state.LastOutputFile != "" {
-		fmt.Printf("idle (last recording: %s)\n", state.LastOutputFile)
+		fmt.Printf("%s (last recording: %s)\n", idle, state.LastOutputFile)
 		return
 	}
-	fmt.Println("idle")
+	fmt.Println(idle)
 }
 
 func formatDuration(seconds int64) string {

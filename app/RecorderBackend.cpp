@@ -207,7 +207,8 @@ RecorderBackend::RecorderBackend(QObject *parent)
     m_shortcuts = new GlobalShortcuts(
         QStringLiteral("remcorder"),
         {{QStringLiteral("toggle-recording"), QStringLiteral("Start or stop recording"), QStringLiteral("LOGO+SHIFT+r")},
-         {QStringLiteral("toggle-pause"), QStringLiteral("Pause or resume recording"), QStringLiteral("LOGO+SHIFT+p")}},
+         {QStringLiteral("toggle-pause"), QStringLiteral("Pause or resume recording"), QStringLiteral("LOGO+SHIFT+p")},
+         {QStringLiteral("save-replay"), QStringLiteral("Save instant replay"), QStringLiteral("LOGO+ALT+r")}},
         this);
     connect(m_shortcuts, &GlobalShortcuts::changed, this, &RecorderBackend::shortcutsChanged);
     connect(m_shortcuts, &GlobalShortcuts::activated, this, &RecorderBackend::triggerShortcut);
@@ -913,6 +914,7 @@ QJsonObject RecorderBackend::recordingOptions() const
         {QStringLiteral("keystrokes"), m_showKeystrokes},
         {QStringLiteral("keystroke_hold"), m_keystrokeHoldSeconds},
         {QStringLiteral("start_delay"), double(m_startDelaySeconds)},
+        {QStringLiteral("replay_seconds"), m_replaySeconds},
     };
     if (m_captureSource == QStringLiteral("region"))
         options.insert(QStringLiteral("region"), m_captureRegion);
@@ -1008,6 +1010,65 @@ void RecorderBackend::togglePause()
     sendCommand({{QStringLiteral("action"), QStringLiteral("toggle-pause")}}, 1500);
 }
 
+void RecorderBackend::setReplaySeconds(int value)
+{
+    const int clean = value <= 15 ? 15 : value <= 30 ? 30 : value <= 60 ? 60 : 120;
+    if (clean == m_replaySeconds)
+        return;
+    m_replaySeconds = clean;
+    saveSetting(QStringLiteral("replaySeconds"), clean);
+    emit settingsChanged();
+    updateTray();
+    if (!m_replayArmed)
+        return;
+    m_replayRestartPending = true;
+    sendCommand({{QStringLiteral("action"), QStringLiteral("replay-stop")}}, 13000,
+                [this](const DaemonReply &reply) {
+                    const bool restart = std::exchange(m_replayRestartPending, false);
+                    if (!reply.ok || !restart)
+                        return;
+                    applyState(reply.state);
+                    setReplayArmed(true);
+                });
+}
+
+void RecorderBackend::setReplayArmed(bool armed)
+{
+    if (!armed) {
+        m_replayRestartPending = false;
+        if (m_replayArmed)
+            sendCommand({{QStringLiteral("action"), QStringLiteral("replay-stop")}}, 13000);
+        return;
+    }
+    if (m_replayArmed || m_recording || m_countdownRemaining > 0)
+        return;
+    if (m_captureSource == QStringLiteral("region") && m_captureRegion.isEmpty()) {
+        setError(QStringLiteral("Drag a region to capture before turning on instant replay."));
+        updateTray();
+        return;
+    }
+    if (m_desktopAudioEnabled || m_microphoneEnabled)
+        refreshDevices();
+    QJsonObject options = recordingOptions();
+    if (m_captureSource == QStringLiteral("portal"))
+        options.insert(QStringLiteral("restore_portal_session"), m_selectionReady);
+    sendCommand({
+        {QStringLiteral("action"), QStringLiteral("replay-start")},
+        {QStringLiteral("options"), options},
+    }, 3000, [this](const DaemonReply &) { updateTray(); });
+}
+
+void RecorderBackend::saveReplay()
+{
+    if (!m_replayArmed) {
+        setError(QStringLiteral("Turn on instant replay first."));
+        return;
+    }
+    if (m_replaySaving)
+        return;
+    sendCommand({{QStringLiteral("action"), QStringLiteral("save-replay")}}, 13000);
+}
+
 void RecorderBackend::refreshDevices()
 {
     m_monitors = discover(QStringLiteral("--list-monitors"), false);
@@ -1056,6 +1117,8 @@ void RecorderBackend::triggerShortcut(const QString &id)
             startRecording();
     } else if (id == QStringLiteral("toggle-pause") && m_recording) {
         togglePause();
+    } else if (id == QStringLiteral("save-replay")) {
+        saveReplay();
     }
 }
 
@@ -1803,6 +1866,15 @@ void RecorderBackend::applyState(const QJsonObject &state)
     m_awaitingFirstFrame = state.value(QStringLiteral("awaiting_first_frame")).toBool();
     m_choosingSource = state.value(QStringLiteral("selecting")).toBool();
     m_selectionReady = state.value(QStringLiteral("selection_ready")).toBool();
+    m_replayArmed = state.value(QStringLiteral("replay")).toBool();
+    m_replaySaving = state.value(QStringLiteral("replay_saving")).toBool();
+    const int previousReplaySaves = std::exchange(
+        m_replaySaves, state.value(QStringLiteral("replay_saves")).toInt());
+    const int activeReplaySeconds = state.value(QStringLiteral("replay_seconds")).toInt();
+    if (m_replayArmed && activeReplaySeconds > 0 && activeReplaySeconds != m_replaySeconds) {
+        m_replaySeconds = activeReplaySeconds;
+        emit settingsChanged();
+    }
     syncCountdown(state.value(QStringLiteral("countdown_ms")).toInteger());
 
     m_elapsedBaseMs = state.contains(QStringLiteral("elapsed_ms"))
@@ -1855,6 +1927,18 @@ void RecorderBackend::applyState(const QJsonObject &state)
             copyRecording(m_lastOutputFile);
         emit recordingSaved(m_lastOutputFile);
     }
+
+    const bool replayBaseline = previousReplaySaves < 0;
+    if (replayBaseline && m_replaySaves > 0 && QFileInfo::exists(m_lastOutputFile))
+        rememberRecentRecording(m_lastOutputFile);
+    const bool replaySaved = !replayBaseline && m_replaySaves > previousReplaySaves
+        && !m_lastOutputFile.isEmpty();
+    if (replaySaved) {
+        playStopCue();
+        notifyTray(QStringLiteral("Replay saved"), m_lastOutputFile);
+        rememberRecentRecording(m_lastOutputFile);
+        emit recordingSaved(m_lastOutputFile);
+    }
 }
 
 void RecorderBackend::tickClock()
@@ -1886,6 +1970,8 @@ void RecorderBackend::setServiceAvailable(bool available)
     if (available == m_serviceAvailable)
         return;
     m_serviceAvailable = available;
+    if (!available)
+        m_replaySaves = -1;
     if (available) {
         m_daemonError.clear();
         setError({});
@@ -1936,6 +2022,9 @@ void RecorderBackend::loadSettings()
     m_webcamMirrored = settings.value(QStringLiteral("webcamMirrored"), true).toBool();
     m_startDelaySeconds = qBound(
         0, settings.value(QStringLiteral("startDelaySeconds"), 0).toInt(), 30);
+    m_replaySeconds = settings.value(QStringLiteral("replaySeconds"), 30).toInt();
+    if (!QList<int>{15, 30, 60, 120}.contains(m_replaySeconds))
+        m_replaySeconds = 30;
     m_recentRecordings.clear();
     for (const QVariant &entry : settings.value(QStringLiteral("recentRecordings")).toList()) {
         if (QFileInfo::exists(entry.toString()))
@@ -1972,6 +2061,17 @@ void RecorderBackend::setupTray()
     m_keystrokesAction->setCheckable(true);
     m_keystrokesAction->setChecked(m_showKeystrokes);
     m_trayMenu->addSeparator();
+    m_replayAction = m_trayMenu->addAction(QStringLiteral("Instant replay"));
+    m_replayAction->setCheckable(true);
+    m_saveReplayAction = m_trayMenu->addAction(QStringLiteral("Save replay"));
+    m_replayLengthMenu = m_trayMenu->addMenu(QStringLiteral("Replay length"));
+    for (int seconds : {15, 30, 60, 120}) {
+        QAction *length = m_replayLengthMenu->addAction(QStringLiteral("%1 seconds").arg(seconds));
+        length->setCheckable(true);
+        length->setData(seconds);
+        connect(length, &QAction::triggered, this, [this, seconds] { setReplaySeconds(seconds); });
+    }
+    m_trayMenu->addSeparator();
     m_openAction = m_trayMenu->addAction(QStringLiteral("Open recordings folder"));
     m_revealAction = m_trayMenu->addAction(QStringLiteral("Show last recording in folder"));
     m_openTrimAction = m_trayMenu->addAction(QStringLiteral("Open last trimmed copy"));
@@ -1990,6 +2090,8 @@ void RecorderBackend::setupTray()
     connect(m_stopAction, &QAction::triggered, this, &RecorderBackend::stopRecording);
     connect(m_discardAction, &QAction::triggered, this, &RecorderBackend::discardRecording);
     connect(m_keystrokesAction, &QAction::toggled, this, &RecorderBackend::setShowKeystrokes);
+    connect(m_replayAction, &QAction::triggered, this, &RecorderBackend::setReplayArmed);
+    connect(m_saveReplayAction, &QAction::triggered, this, &RecorderBackend::saveReplay);
     connect(m_openAction, &QAction::triggered, this, &RecorderBackend::openOutputDirectory);
     connect(m_revealAction, &QAction::triggered, this, &RecorderBackend::revealLastRecording);
     connect(m_openTrimAction, &QAction::triggered,
@@ -2028,6 +2130,19 @@ void RecorderBackend::updateTray()
     m_discardAction->setEnabled(m_serviceAvailable && m_recording);
     if (m_keystrokesAction->isChecked() != m_showKeystrokes)
         m_keystrokesAction->setChecked(m_showKeystrokes);
+    m_replayAction->setEnabled(m_serviceAvailable && !m_recording && m_countdownRemaining == 0);
+    m_replayAction->setChecked(m_replayArmed);
+    m_replayAction->setText(m_recording ? QStringLiteral("Instant replay (off while recording)")
+                                        : QStringLiteral("Instant replay"));
+    m_saveReplayAction->setEnabled(m_serviceAvailable && m_replayArmed && !m_replaySaving);
+    m_saveReplayAction->setText(m_replaySaving ? QStringLiteral("Saving replay…")
+                                               : QStringLiteral("Save last %1s").arg(m_replaySeconds));
+    for (QAction *length : m_replayLengthMenu->actions())
+        length->setChecked(length->data().toInt() == m_replaySeconds);
+    if (m_trayShowsReplay != m_replayArmed) {
+        m_trayShowsReplay = m_replayArmed;
+        m_tray->setIcon(m_replayArmed ? branding::armedTrayIcon() : branding::trayIcon());
+    }
     m_openTrimAction->setEnabled(!m_lastTrimmedOutputFile.isEmpty() && !m_processingTrim);
     m_copyPathAction->setEnabled(!m_lastOutputFile.isEmpty());
     m_revealAction->setEnabled(!m_lastOutputFile.isEmpty());
@@ -2044,6 +2159,8 @@ void RecorderBackend::updateTray()
         m_tray->setToolTip(QStringLiteral("%1 · %2")
                                .arg(m_paused ? QStringLiteral("Paused") : QStringLiteral("Recording"),
                                     formatDuration(m_durationSeconds)));
+    } else if (m_replayArmed) {
+        m_tray->setToolTip(QStringLiteral("Remcorder · Instant replay armed, last %1s").arg(m_replaySeconds));
     } else {
         m_tray->setToolTip(QStringLiteral("Remcorder · Ready"));
     }
