@@ -18,6 +18,7 @@ class QAudioSink;
 class QAudioSource;
 class QIODevice;
 class QMenu;
+class RecordingMuter;
 class QTimer;
 
 class RecorderBackend final : public QObject
@@ -76,6 +77,9 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool choosingSource READ choosingSource NOTIFY stateChanged)
     Q_PROPERTY(bool awaitingFirstFrame READ awaitingFirstFrame NOTIFY stateChanged)
     Q_PROPERTY(QVariantList recentRecordings READ recentRecordings NOTIFY recentRecordingsChanged)
+    Q_PROPERTY(bool copyOnStop READ copyOnStop WRITE setCopyOnStop NOTIFY settingsChanged)
+    Q_PROPERTY(QStringList mutingRecordings READ mutingRecordings NOTIFY muteStateChanged)
+    Q_PROPERTY(QVariantMap audioTracks READ audioTracks NOTIFY audioTracksChanged)
 
     Q_PROPERTY(bool micMonitorEnabled READ micMonitorEnabled WRITE setMicMonitorEnabled NOTIFY micMonitorChanged)
     Q_PROPERTY(bool micMonitorActive READ micMonitorActive NOTIFY micMonitorChanged)
@@ -153,6 +157,10 @@ public:
     bool choosingSource() const { return m_choosingSource; }
     bool awaitingFirstFrame() const { return m_awaitingFirstFrame; }
     QVariantList recentRecordings() const { return m_recentRecordings; }
+    bool copyOnStop() const { return m_copyOnStop; }
+    void setCopyOnStop(bool value);
+    QStringList mutingRecordings() const;
+    QVariantMap audioTracks() const { return m_audioTracks; }
 
     bool micMonitorEnabled() const { return m_micMonitorEnabled; }
     bool micMonitorActive() const { return m_micSource != nullptr; }
@@ -212,7 +220,10 @@ public:
     Q_INVOKABLE void cancelBlurPreview();
     Q_INVOKABLE void openLastTrimmedRecording();
     Q_INVOKABLE QString formatDuration(qint64 seconds) const;
-    Q_INVOKABLE void copyLastOutputPath();
+    Q_INVOKABLE void copyRecording(const QString &path);
+    Q_INVOKABLE void copyLastRecording();
+    Q_INVOKABLE void probeAudio(const QString &path);
+    Q_INVOKABLE void muteRecording(const QString &path);
     Q_INVOKABLE void openRecentRecording(const QString &path);
     Q_INVOKABLE void revealRecording(const QString &path);
     Q_INVOKABLE void revealLastRecording();
@@ -242,6 +253,10 @@ signals:
     void keystrokesChanged();
     void requestShow();
     void recordingSaved(const QString &path);
+    void recordingCopied(const QString &path);
+    void muteStateChanged();
+    void audioTracksChanged();
+    void muteFinished(const QString &path, const QString &error);
 
 private:
     void triggerShortcut(const QString &id);
@@ -362,6 +377,10 @@ private:
     bool m_awaitingFirstFrame = false;
     bool m_startAfterSelection = false;
     QVariantList m_recentRecordings;
+    bool m_copyOnStop = false;
+    QVariantMap m_audioTracks;
+    RecordingMuter *m_muter = nullptr;
+    QString m_renamingRecording;
     QString m_lastNotificationPath;
 
     DaemonClient *m_daemon = nullptr;

@@ -1,6 +1,7 @@
 #include "RecorderBackend.h"
 
 #include "Branding.h"
+#include "RecordingFiles.h"
 
 #include <QAction>
 #include <QApplication>
@@ -25,6 +26,7 @@
 #include <QJsonObject>
 #include <QMediaDevices>
 #include <QMenu>
+#include <QMimeData>
 #include <QMimeDatabase>
 #include <QProcess>
 #include <QRegularExpression>
@@ -170,6 +172,19 @@ RecorderBackend::RecorderBackend(QObject *parent)
     connect(m_shortcuts, &GlobalShortcuts::changed, this, &RecorderBackend::shortcutsChanged);
     connect(m_shortcuts, &GlobalShortcuts::activated, this, &RecorderBackend::triggerShortcut);
     connect(m_shortcuts, &GlobalShortcuts::failed, this, &RecorderBackend::setError);
+
+    m_muter = new RecordingMuter(this);
+    connect(m_muter, &RecordingMuter::muteStarted, this, &RecorderBackend::muteStateChanged);
+    connect(m_muter, &RecordingMuter::audioProbed, this, [this](const QString &path, bool hasAudio) {
+        if (m_audioTracks.value(path) == QVariant(hasAudio))
+            return;
+        m_audioTracks.insert(path, hasAudio);
+        emit audioTracksChanged();
+    });
+    connect(m_muter, &RecordingMuter::muteFinished, this, [this](const QString &path, const QString &error) {
+        emit muteStateChanged();
+        emit muteFinished(path, error);
+    });
 
     loadSettings();
     setupTray();
@@ -1393,11 +1408,49 @@ void RecorderBackend::openLastTrimmedRecording()
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_lastTrimmedOutputFile));
 }
 
-void RecorderBackend::copyLastOutputPath()
+void RecorderBackend::copyRecording(const QString &path)
 {
-    if (m_lastOutputFile.isEmpty())
+    if (path.isEmpty())
         return;
-    QGuiApplication::clipboard()->setText(m_lastOutputFile);
+    if (!QFileInfo::exists(path)) {
+        setError(QStringLiteral("%1 no longer exists, so nothing was copied.").arg(QFileInfo(path).fileName()));
+        return;
+    }
+    QGuiApplication::clipboard()->setMimeData(recordingMimeData(path));
+    emit recordingCopied(path);
+}
+
+void RecorderBackend::copyLastRecording()
+{
+    copyRecording(m_lastOutputFile);
+}
+
+void RecorderBackend::setCopyOnStop(bool value)
+{
+    if (value == m_copyOnStop)
+        return;
+    m_copyOnStop = value;
+    saveSetting(QStringLiteral("copyOnStop"), value);
+    emit settingsChanged();
+}
+
+QStringList RecorderBackend::mutingRecordings() const
+{
+    return m_muter->mutingPaths();
+}
+
+void RecorderBackend::probeAudio(const QString &path)
+{
+    m_muter->probeAudio(path);
+}
+
+void RecorderBackend::muteRecording(const QString &path)
+{
+    if (!path.isEmpty() && path == m_renamingRecording) {
+        emit muteFinished(path, QStringLiteral("Wait for the rename to finish before removing the audio."));
+        return;
+    }
+    m_muter->mute(path);
 }
 
 void RecorderBackend::openRecentRecording(const QString &path)
@@ -1442,11 +1495,16 @@ QString RecorderBackend::renameLastRecording(const QString &name)
         return QStringLiteral("Give the recording a name.");
     if (trimmed.contains(QLatin1Char('/')))
         return QStringLiteral("Use a plain file name without slashes.");
+    if (m_muter->muting(m_lastOutputFile))
+        return QStringLiteral("Wait for the audio to be removed before renaming.");
     const QString previous = m_lastOutputFile;
+    m_renamingRecording = previous;
     sendCommand({{QStringLiteral("action"), QStringLiteral("rename")},
                  {QStringLiteral("path"), trimmed}},
                 1500,
                 [this, previous](const DaemonReply &reply) {
+                    if (m_renamingRecording == previous)
+                        m_renamingRecording.clear();
                     if (!reply.ok) {
                         emit renameFinished(reply.error);
                         return;
@@ -1589,6 +1647,8 @@ void RecorderBackend::applyState(const QJsonObject &state)
         playStopCue();
         notifyTray(QStringLiteral("Recording saved"), m_lastOutputFile);
         rememberRecentRecording(m_lastOutputFile);
+        if (m_copyOnStop)
+            copyRecording(m_lastOutputFile);
         emit recordingSaved(m_lastOutputFile);
     }
 }
@@ -1648,6 +1708,7 @@ void RecorderBackend::loadSettings()
     if (!QFileInfo::exists(m_lastTrimmedOutputFile))
         m_lastTrimmedOutputFile.clear();
     m_soundCuesEnabled = settings.value(QStringLiteral("soundCuesEnabled"), true).toBool();
+    m_copyOnStop = settings.value(QStringLiteral("copyOnStop"), false).toBool();
     if (settings.value(QStringLiteral("globalShortcuts"), false).toBool())
         m_shortcuts->enable();
     m_showKeystrokes = settings.value(QStringLiteral("showKeystrokes"), false).toBool();
@@ -1710,7 +1771,7 @@ void RecorderBackend::setupTray()
     m_openAction = m_trayMenu->addAction(QStringLiteral("Open recordings folder"));
     m_revealAction = m_trayMenu->addAction(QStringLiteral("Show last recording in folder"));
     m_openTrimAction = m_trayMenu->addAction(QStringLiteral("Open last trimmed copy"));
-    m_copyPathAction = m_trayMenu->addAction(QStringLiteral("Copy last recording path"));
+    m_copyPathAction = m_trayMenu->addAction(QStringLiteral("Copy last recording"));
     m_recentMenu = m_trayMenu->addMenu(QStringLiteral("Recent recordings"));
     m_quitAction = m_trayMenu->addAction(QStringLiteral("Quit"));
 
@@ -1729,7 +1790,7 @@ void RecorderBackend::setupTray()
     connect(m_revealAction, &QAction::triggered, this, &RecorderBackend::revealLastRecording);
     connect(m_openTrimAction, &QAction::triggered,
             this, &RecorderBackend::openLastTrimmedRecording);
-    connect(m_copyPathAction, &QAction::triggered, this, &RecorderBackend::copyLastOutputPath);
+    connect(m_copyPathAction, &QAction::triggered, this, &RecorderBackend::copyLastRecording);
     connect(m_quitAction, &QAction::triggered, qApp, &QCoreApplication::quit);
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
@@ -1788,6 +1849,7 @@ void RecorderBackend::updateRecentMenu()
 {
     if (!m_recentMenu)
         return;
+    qDeleteAll(m_recentMenu->findChildren<QMenu *>(Qt::FindDirectChildrenOnly));
     m_recentMenu->clear();
     if (m_recentRecordings.isEmpty()) {
         QAction *empty = m_recentMenu->addAction(QStringLiteral("No recordings yet"));
@@ -1796,8 +1858,11 @@ void RecorderBackend::updateRecentMenu()
     }
     for (const QVariant &entry : m_recentRecordings) {
         const QString path = entry.toString();
-        QAction *action = m_recentMenu->addAction(QFileInfo(path).fileName());
-        connect(action, &QAction::triggered, this, [this, path] { openRecentRecording(path); });
+        QMenu *recording = m_recentMenu->addMenu(QFileInfo(path).fileName());
+        QAction *open = recording->addAction(QStringLiteral("Open"));
+        QAction *copy = recording->addAction(QStringLiteral("Copy to clipboard"));
+        connect(open, &QAction::triggered, this, [this, path] { openRecentRecording(path); });
+        connect(copy, &QAction::triggered, this, [this, path] { copyRecording(path); });
     }
 }
 

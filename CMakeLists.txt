@@ -37,6 +37,8 @@ qt_add_executable(remcorder
     app/GlobalShortcuts.h
     app/RecorderBackend.cpp
     app/RecorderBackend.h
+    app/RecordingFiles.cpp
+    app/RecordingFiles.h
     app/SingleInstance.cpp
     app/SingleInstance.h
     app/TrimPreview.cpp
@@ -191,6 +193,14 @@ if(REMCORDER_BUILD_TESTS)
     )
     target_include_directories(globalshortcuts-tests PRIVATE app)
     target_link_libraries(globalshortcuts-tests PRIVATE Qt6::Test Qt6::DBus)
+    qt_add_executable(recordingfiles-tests
+        tests/recordingfiles.cpp
+        app/RecordingFiles.cpp app/RecordingFiles.h
+    )
+    target_include_directories(recordingfiles-tests PRIVATE app)
+    target_link_libraries(recordingfiles-tests PRIVATE Qt6::Test Qt6::Gui)
+    add_test(NAME recordingfiles COMMAND recordingfiles-tests)
+
     find_program(DBUS_RUN_SESSION dbus-run-session)
     if(DBUS_RUN_SESSION)
         add_test(NAME globalshortcuts COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:globalshortcuts-tests>)
