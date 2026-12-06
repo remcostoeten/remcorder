@@ -12,15 +12,23 @@ Card {
     property string renameError: ""
     property bool renamePending: false
     property var info: ({})
+    property string muteError: ""
+    property bool copied: false
+    readonly property bool muting: backend.mutingRecordings.indexOf(path) >= 0
+    readonly property var hasAudio: backend.audioTracks[path]
+    readonly property string errorText: renameError.length > 0 ? renameError : muteError
 
     signal trimRequested(string path)
     signal dismissed()
 
     function refreshInfo() {
         info = backend.recordingInfo(path)
+        backend.probeAudio(path)
     }
 
     function startRename() {
+        if (muting)
+            return
         nameField.text = info.baseName || ""
         renaming = true
         nameField.forceActiveFocus()
@@ -49,6 +57,20 @@ Card {
             card.renameError = error
             if (error.length > 0)
                 renameErrorTimer.restart()
+        }
+        function onMuteFinished(target, error) {
+            if (target !== card.path)
+                return
+            card.refreshInfo()
+            card.muteError = error
+            if (error.length > 0)
+                renameErrorTimer.restart()
+        }
+        function onRecordingCopied(target) {
+            if (target !== card.path)
+                return
+            card.copied = true
+            copiedTimer.restart()
         }
     }
 
@@ -95,6 +117,10 @@ Card {
             parts.push(clockLabel(thumbPlayer.duration))
         if (info.sizeLabel)
             parts.push(info.sizeLabel)
+        if (muting)
+            parts.push("Muting…")
+        else if (hasAudio === false)
+            parts.push("No audio")
         return parts.join("  ·  ")
     }
 
@@ -108,6 +134,8 @@ Card {
     onPathChanged: {
         renaming = false
         renameError = ""
+        muteError = ""
+        copied = false
         refreshInfo()
         thumbPlayer.stop()
         savedPreview.clear()
@@ -119,7 +147,16 @@ Card {
     Timer {
         id: renameErrorTimer
         interval: 6000
-        onTriggered: card.renameError = ""
+        onTriggered: {
+            card.renameError = ""
+            card.muteError = ""
+        }
+    }
+
+    Timer {
+        id: copiedTimer
+        interval: 1600
+        onTriggered: card.copied = false
     }
 
     Timer {
@@ -346,11 +383,11 @@ Card {
                 Text {
                     Layout.fillWidth: true
                     Layout.leftMargin: 8
-                    text: card.renameError.length > 0
-                        ? card.renameError
+                    text: card.errorText.length > 0
+                        ? card.errorText
                         : card.metaLine.length > 0 ? card.metaLine : "Reading file…"
-                    color: card.renameError.length > 0 ? Theme.amber : Theme.inkDim
-                    font.family: card.renameError.length > 0 ? Theme.sans : Theme.mono
+                    color: card.errorText.length > 0 ? Theme.amber : Theme.inkDim
+                    font.family: card.errorText.length > 0 ? Theme.sans : Theme.mono
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }
@@ -390,18 +427,33 @@ Card {
                 fill: "transparent"
                 bordered: false
                 textColor: Theme.inkDim
+                enabled: !card.muting
                 Accessible.name: "Rename recording"
                 onClicked: card.startRename()
             }
             GhostButton {
                 implicitHeight: 30
                 implicitWidth: 34
-                glyph: "copy"
+                glyph: "mute"
                 fill: "transparent"
                 bordered: false
                 textColor: Theme.inkDim
-                Accessible.name: "Copy path"
-                onClicked: backend.copyLastOutputPath()
+                enabled: !card.muting && !card.renamePending && card.hasAudio !== false
+                Accessible.name: card.hasAudio === false ? "Recording has no audio" : "Remove audio"
+                onClicked: {
+                    card.muteError = ""
+                    backend.muteRecording(card.path)
+                }
+            }
+            GhostButton {
+                implicitHeight: 30
+                implicitWidth: 34
+                glyph: card.copied ? "check" : "copy"
+                fill: "transparent"
+                bordered: false
+                textColor: card.copied ? Theme.successInk : Theme.inkDim
+                Accessible.name: "Copy recording to clipboard"
+                onClicked: backend.copyRecording(card.path)
             }
         }
     }

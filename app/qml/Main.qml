@@ -1339,6 +1339,36 @@ ApplicationWindow {
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 1
+
+                    Text {
+                        text: "Copy when saved"
+                        color: Theme.ink
+                        font.family: Theme.sans
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Put each new recording on the clipboard, ready to paste into a chat."
+                        color: Theme.inkFaint
+                        font.family: Theme.sans
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                ModernSwitch {
+                    checked: backend.copyOnStop
+                    onToggled: backend.copyOnStop = checked
+                }
+            }
+
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }
 
             ColumnLayout {

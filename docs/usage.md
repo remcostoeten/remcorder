@@ -91,9 +91,32 @@ pencil) to rename the file in place — the extension is kept, and a name that i
 already taken is refused inline. **Open** plays the file, **Show in folder**
 selects it in your file manager (through `org.freedesktop.FileManager1`, falling
 back to opening the folder), **Trim** opens the editor, and the copy button puts
-the path on the clipboard. The card stays for the last recording until you
-dismiss it or start a new one; the Library and the tray menu also offer
-**Show in folder** per recording.
+the recording itself on the clipboard. The card stays for the last recording
+until you dismiss it or start a new one; the Library and the tray menu also
+offer **Show in folder** per recording.
+
+### Copy to the clipboard
+
+The copy button places the file on the clipboard as a file, not as text, so
+Slack, Discord, Teams, a GitHub comment or a file manager paste the video
+itself. Apps that only accept text paste the path instead. The Library has the
+same button on every recording, and the tray menu offers **Copy last recording**
+and **Copy to clipboard** under each entry in **Recent recordings**.
+
+Turn on **Recording → Copy when saved** to copy every new recording as soon as
+it is saved.
+
+### Mute a recording
+
+The speaker button on the card, and on each recording in the Library, removes
+the audio track from the file. The video is copied as is, without re-encoding,
+so it takes a moment even for long recordings. The original file is replaced,
+because the point is that the audio no longer exists: ffmpeg writes a hidden
+copy next to it, which then replaces the original in one step. If ffmpeg is
+missing or fails, an error appears on the card and the original stays
+untouched. The card shows the new size and **No audio** afterwards, and the
+button is disabled for files without an audio track. Muting needs `ffmpeg` and
+`ffprobe`.
 
 ## Trimming
 

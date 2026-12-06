@@ -118,6 +118,47 @@ Popup {
                 required property int index
 
                 readonly property bool isLatest: index === 0
+                readonly property bool muting: backend.mutingRecordings.indexOf(modelData) >= 0
+                readonly property var hasAudio: backend.audioTracks[modelData]
+                property string muteError: ""
+                property bool copied: false
+                readonly property string status: muteError.length > 0
+                    ? muteError
+                    : muting ? "Muting…"
+                    : [isLatest ? "Most recent" : "", hasAudio === false ? "No audio" : ""]
+                        .filter(part => part.length > 0).join("  ·  ")
+
+                Component.onCompleted: backend.probeAudio(modelData)
+                onModelDataChanged: backend.probeAudio(modelData)
+
+                Connections {
+                    target: backend
+                    function onMuteFinished(target, error) {
+                        if (target !== row.modelData)
+                            return
+                        row.muteError = error
+                        if (error.length > 0)
+                            rowErrorTimer.restart()
+                    }
+                    function onRecordingCopied(target) {
+                        if (target !== row.modelData)
+                            return
+                        row.copied = true
+                        rowCopiedTimer.restart()
+                    }
+                }
+
+                Timer {
+                    id: rowErrorTimer
+                    interval: 6000
+                    onTriggered: row.muteError = ""
+                }
+
+                Timer {
+                    id: rowCopiedTimer
+                    interval: 1600
+                    onTriggered: row.copied = false
+                }
 
                 width: list.width - (list.ScrollBar.vertical.visible ? 12 : 0)
                 height: 52
@@ -158,11 +199,13 @@ Popup {
                             elide: Text.ElideMiddle
                         }
                         Text {
-                            visible: row.isLatest
-                            text: "Most recent"
-                            color: Theme.inkFaint
+                            Layout.fillWidth: true
+                            visible: row.status.length > 0
+                            text: row.status
+                            color: row.muteError.length > 0 ? Theme.amber : Theme.inkFaint
                             font.family: Theme.sans
                             font.pixelSize: 11
+                            elide: Text.ElideRight
                         }
                     }
 
@@ -188,12 +231,26 @@ Popup {
                     }
                     GhostButton {
                         opacity: rowHover.hovered ? 1 : 0.75
-                        visible: row.isLatest
                         implicitWidth: 34
                         implicitHeight: 30
-                        glyph: "copy"
-                        Accessible.name: "Copy path"
-                        onClicked: backend.copyLastOutputPath()
+                        glyph: row.copied ? "check" : "copy"
+                        textColor: row.copied ? Theme.successInk : Theme.ink
+                        Accessible.name: "Copy recording to clipboard"
+                        onClicked: backend.copyRecording(row.modelData)
+
+                        Behavior on opacity { NumberAnimation { duration: 130 } }
+                    }
+                    GhostButton {
+                        opacity: rowHover.hovered ? 1 : 0.75
+                        implicitWidth: 34
+                        implicitHeight: 30
+                        glyph: "mute"
+                        enabled: !row.muting && row.hasAudio !== false
+                        Accessible.name: row.hasAudio === false ? "Recording has no audio" : "Remove audio"
+                        onClicked: {
+                            row.muteError = ""
+                            backend.muteRecording(row.modelData)
+                        }
 
                         Behavior on opacity { NumberAnimation { duration: 130 } }
                     }
