@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/remcostoeten/remcorder/internal/clicks"
 	"github.com/remcostoeten/remcorder/internal/control"
 	"github.com/remcostoeten/remcorder/internal/keystrokes"
 	"github.com/remcostoeten/remcorder/internal/recorder"
@@ -114,12 +115,18 @@ func main() {
 	if *showKeys {
 		reportKeyboards()
 	}
+	clicks.UnloadLeftoverKWinScript()
+	var tracker *clickTracker
+	pointer := clicks.NewInput(func(sample clicks.Sample) { tracker.add(sample) })
+	tracker = newClickTracker(pointer, engine.Monitors, log.Printf)
+	defer tracker.close()
 
 	engine.SetStateListener(func(state recorder.State) {
 		if err := publishJSON(stateFile, state); err != nil {
 			log.Printf("publish state: %v", err)
 		}
 		events.publish(control.Event{Type: "state", State: &state})
+		tracker.observe(state)
 		if state.Keystrokes {
 			monitor.SetHold(time.Duration(state.KeystrokeHold * float64(time.Second)))
 		}

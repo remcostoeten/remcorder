@@ -1,5 +1,6 @@
 #include "RecorderBackend.h"
 
+#include "AutoZoom.h"
 #include "Branding.h"
 #include "ExportPresets.h"
 #include "RecordingFiles.h"
@@ -1324,7 +1325,8 @@ void RecorderBackend::exportTrim(const QString &source,
                                  const QString &format,
                                  int gifWidth,
                                  int gifFps,
-                                 int sizeLimitMegabytes)
+                                 int sizeLimitMegabytes,
+                                 const QVariantList &zoomKeyframes)
 {
     if (!ExportPresets::isKnownFormat(format)) {
         setError(QStringLiteral("Unsupported export format: %1").arg(format));
@@ -1390,8 +1392,15 @@ void RecorderBackend::exportTrim(const QString &source,
             .arg(outputInfo.completeBaseName(), ExportPresets::outputSuffix(format)));
     QFile::remove(m_trimTemporaryFile);
 
-    const double frameRate = motionBlur || segmented ? probeFrameRate(source) : 0.0;
-    const ExportPresets::ExportRange range = ExportPresets::exportRange(source, kept, frameRate);
+    const bool zoomed = !zoomKeyframes.isEmpty();
+    const double frameRate = motionBlur || segmented || zoomed ? probeFrameRate(source) : 0.0;
+    ExportPresets::ExportRange range = ExportPresets::exportRange(source, kept, frameRate);
+    if (zoomed) {
+        const ExportPresets::MediaInfo info = mediaInfo(source);
+        range.zoomFilter = AutoZoom::zoomFilter(
+            AutoZoom::normalizedKeyframes(AutoZoom::keyframesFromVariant(zoomKeyframes), info.width, info.height),
+            range.startSeconds, range.durationSeconds, info.width, info.height, frameRate);
+    }
     const QString prefilter = motionBlur
         ? motionBlurFilter(motionBlurStrength, frameRate)
         : QString();
@@ -1497,6 +1506,58 @@ QVariantMap RecorderBackend::exportEstimate(const QString &source,
         {QStringLiteral("label"), bytes > 0 ? formatBytes(bytes) : QString()},
         {QStringLiteral("fits"), fits},
         {QStringLiteral("seconds"), selected},
+    };
+}
+
+QVariantMap RecorderBackend::autoZoomData(const QString &path)
+{
+    QVariantMap data{
+        {QStringLiteral("available"), false},
+        {QStringLiteral("estimated"), false},
+        {QStringLiteral("keyframes"), QVariantList{}},
+        {QStringLiteral("width"), 0},
+        {QStringLiteral("height"), 0},
+        {QStringLiteral("message"), QStringLiteral("This video has no click log. Remcorder records one for "
+                                                   "monitor and region captures.")},
+    };
+    QFile file(AutoZoom::sidecarPath(path));
+    if (!file.open(QIODevice::ReadOnly))
+        return data;
+    const ExportPresets::MediaInfo info = mediaInfo(path);
+    const AutoZoom::ClickLog log = AutoZoom::parseClickLog(file.readAll(), info.width, info.height);
+    if (!log.valid) {
+        data.insert(QStringLiteral("message"), QStringLiteral("The click log for this video could not be read."));
+        return data;
+    }
+    const QList<AutoZoom::Keyframe> keyframes = AutoZoom::keyframesFromClicks(log.clicks, info.width, info.height);
+    data.insert(QStringLiteral("available"), true);
+    data.insert(QStringLiteral("estimated"), log.source != QStringLiteral("kwin"));
+    data.insert(QStringLiteral("keyframes"), AutoZoom::keyframesToVariant(keyframes));
+    data.insert(QStringLiteral("width"), info.width);
+    data.insert(QStringLiteral("height"), info.height);
+    data.insert(QStringLiteral("message"), keyframes.isEmpty()
+        ? QStringLiteral("No clicks were recorded in this video.")
+        : QString());
+    return data;
+}
+
+QVariantList RecorderBackend::normalizeZoomKeyframes(const QVariantList &keyframes, int width, int height) const
+{
+    return AutoZoom::keyframesToVariant(
+        AutoZoom::normalizedKeyframes(AutoZoom::keyframesFromVariant(keyframes), width, height));
+}
+
+QVariantMap RecorderBackend::zoomWindow(const QVariantList &keyframes, double seconds, int width, int height) const
+{
+    if (width <= 0 || height <= 0)
+        return QVariantMap{{QStringLiteral("x"), 0.0}, {QStringLiteral("y"), 0.0},
+                           {QStringLiteral("width"), 1.0}, {QStringLiteral("height"), 1.0}};
+    const AutoZoom::Window window = AutoZoom::windowAt(AutoZoom::keyframesFromVariant(keyframes), seconds, width, height);
+    return QVariantMap{
+        {QStringLiteral("x"), window.x / width},
+        {QStringLiteral("y"), window.y / height},
+        {QStringLiteral("width"), window.width / width},
+        {QStringLiteral("height"), window.height / height},
     };
 }
 

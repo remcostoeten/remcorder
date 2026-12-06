@@ -42,6 +42,8 @@ type replayBuffer struct {
 	done      chan struct{}
 	socket    string
 	seconds   int
+	capture   string
+	region    string
 	stderr    *tailBuffer
 	stopping  bool
 	signalled bool
@@ -112,6 +114,8 @@ func (r *Recorder) StartReplay(options StartOptions) (State, error) {
 		done:    make(chan struct{}),
 		socket:  socket,
 		seconds: config.ReplaySeconds,
+		capture: config.Capture,
+		region:  captureRegion(config),
 		stderr:  stderr,
 	}
 	r.replay = buffer

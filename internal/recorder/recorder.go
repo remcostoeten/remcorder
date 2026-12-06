@@ -13,6 +13,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/remcostoeten/remcorder/internal/clicks"
 )
 
 const (
@@ -94,6 +96,8 @@ type State struct {
 	ReplaySeconds      int     `json:"replay_seconds,omitempty"`
 	ReplaySaving       bool    `json:"replay_saving"`
 	ReplaySaves        int     `json:"replay_saves"`
+	Capture            string  `json:"capture,omitempty"`
+	Region             string  `json:"region,omitempty"`
 }
 
 type countdown struct {
@@ -113,6 +117,8 @@ type Recorder struct {
 	startedAt          time.Time
 	awaitingFirstFrame bool
 	output             string
+	capture            string
+	region             string
 	paused             bool
 	pausedAt           time.Time
 	pausedFor          time.Duration
@@ -299,6 +305,8 @@ func (r *Recorder) launchLocked(config Config) (State, error) {
 	r.startedAt = now
 	r.awaitingFirstFrame = r.firstFrameSupport
 	r.output = output
+	r.capture = config.Capture
+	r.region = captureRegion(config)
 	r.keystrokes = config.Keystrokes
 	r.keystrokeHold = config.KeystrokeHold
 	r.lastError = ""
@@ -344,6 +352,13 @@ func captureArguments(config Config) []string {
 		}
 	}
 	return args
+}
+
+func captureRegion(config Config) string {
+	if config.Capture != CaptureRegion {
+		return ""
+	}
+	return strings.TrimSpace(config.Region)
 }
 
 func validateConfig(config Config) error {
@@ -592,7 +607,11 @@ func (r *Recorder) Rename(target string) (State, error) {
 		} else if renameErr := os.Rename(r.lastOutput, destination); renameErr != nil {
 			err = fmt.Errorf("rename recording: %w", renameErr)
 		} else {
+			moveErr := clicks.MoveSidecar(r.lastOutput, destination)
 			r.lastOutput = destination
+			if moveErr != nil {
+				err = moveErr
+			}
 		}
 	}
 	state := r.stateLocked(time.Now())
@@ -771,6 +790,8 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		state.Replay = true
 		state.ReplaySeconds = r.replay.seconds
 		state.ReplaySaving = r.replay.save != nil
+		state.Capture = r.replay.capture
+		state.Region = r.replay.region
 	}
 	if r.countdown != nil {
 		state.StartingAt = r.countdown.startAt.Format(time.RFC3339Nano)
@@ -784,6 +805,8 @@ func (r *Recorder) stateLocked(now time.Time) State {
 		state.StartedAt = r.startedAt.Format(time.RFC3339)
 		state.OutputFile = r.output
 		state.PID = r.cmd.Process.Pid
+		state.Capture = r.capture
+		state.Region = r.region
 		if !r.awaitingFirstFrame {
 			elapsed := max(0, now.Sub(r.startedAt)-pausedFor)
 			state.DurationSeconds = int64(elapsed / time.Second)

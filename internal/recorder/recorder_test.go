@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/remcostoeten/remcorder/internal/clicks"
 )
 
 func TestRecordingLifecycleFinalizesOutput(t *testing.T) {
@@ -340,6 +342,42 @@ while true; do sleep 0.05; done
 	}
 	if _, err := engine.Rename("   "); err == nil {
 		t.Fatal("Rename() with an empty name succeeded, want error")
+	}
+}
+
+func TestRenameCarriesTheClickLog(t *testing.T) {
+	tempDirectory := t.TempDir()
+	binary := writeFakeRecorder(t, tempDirectory, `
+output=""
+for argument in "$@"; do output="$argument"; done
+trap 'printf "finalized" > "$output"; exit 0' INT
+while true; do sleep 0.05; done
+`)
+	engine := testRecorder(tempDirectory, binary)
+	started, err := engine.Start()
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := engine.Stop(ctx); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if err := clicks.WriteSidecar(started.OutputFile, clicks.Sidecar{Capture: "screen"}); err != nil {
+		t.Fatal(err)
+	}
+
+	renamed, err := engine.Rename("tutorial")
+	if err != nil {
+		t.Fatalf("Rename() error = %v", err)
+	}
+	if _, err := os.Stat(clicks.SidecarPath(started.OutputFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old click log still present: %v", err)
+	}
+	sidecar, err := clicks.ReadSidecar(renamed.LastOutputFile)
+	if err != nil || sidecar.Capture != "screen" {
+		t.Fatalf("ReadSidecar(%q) = %#v, %v", renamed.LastOutputFile, sidecar, err)
 	}
 }
 

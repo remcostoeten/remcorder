@@ -26,11 +26,11 @@ the app nor starting the daemon begins a recording.
 | `app/` | Qt C++ backend and QML interface |
 | `cmd/remcorderd/` | Recording daemon |
 | `cmd/remcorderctl/` | CLI client |
-| `internal/` | Recorder engine, control protocol, and keyboard input |
+| `internal/` | Recorder engine, control protocol, keyboard input and the click log |
 | `overlay/` | Standalone QML recording indicator |
 | `packaging/` | Arch package, desktop entries, icons, and KWin rules |
 | `systemd/` | User service units |
-| `tests/` | Qt tests for annotations, the daemon client, export presets, segment exports, global shortcuts and recording files |
+| `tests/` | Qt tests for annotations, the daemon client, export presets, segment exports, auto-zoom, global shortcuts and recording files |
 
 ## Before opening a pull request
 
