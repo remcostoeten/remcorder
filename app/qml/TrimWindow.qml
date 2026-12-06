@@ -30,13 +30,95 @@ Window {
     property int gifFps: 15
     property int sizeLimitMegabytes: 25
     property var mediaInfo: ({})
+    property var segments: []
+    property int selectedSegment: 0
+    readonly property var currentSegment: segments.length > 0
+        ? segments[Math.min(selectedSegment, segments.length - 1)]
+        : null
+    readonly property bool segmentsEdited: segments.some(segment => segment.removed || segment.speed !== 1)
+    readonly property bool canToggleSegment: segments.length > 1
+        || (currentSegment !== null && currentSegment.removed)
+    readonly property bool canSplit: {
+        const index = segmentIndexAt(trimPlayer.position / 1000)
+        if (index < 0)
+            return false
+        const at = trimPlayer.position / 1000
+        return at - segments[index].start >= 0.1 && segments[index].end - at >= 0.1
+    }
     readonly property bool exportKeepsAudio: !muteAudio && exportVolume > 0.001
     readonly property var exportEstimate: rangeInitialized
         ? backend.exportEstimate(sourcePath, trimPlayer.duration / 1000,
-                                 trimRange.first.value, trimRange.second.value,
+                                 trimRange.first.value, trimRange.second.value, segments,
                                  exportFormat, gifWidth, gifFps, sizeLimitMegabytes,
                                  exportKeepsAudio, mediaInfo)
-        : ({ bytes: 0, label: "", fits: true })
+        : ({ bytes: 0, label: "", fits: true, seconds: 0 })
+
+    function resetSegments(seconds) {
+        segments = seconds > 0 ? [{ start: 0, end: seconds, speed: 1, removed: false }] : []
+        selectedSegment = 0
+    }
+
+    function segmentIndexAt(seconds) {
+        for (let i = 0; i < segments.length; ++i) {
+            if (seconds < segments[i].end || i === segments.length - 1)
+                return i
+        }
+        return -1
+    }
+
+    function selectSegment(index) {
+        if (segments.length === 0)
+            return
+        selectedSegment = Math.max(0, Math.min(segments.length - 1, index))
+        seekTo(segments[selectedSegment].start * 1000)
+    }
+
+    function splitAtPlayhead() {
+        if (!canSplit)
+            return
+        const at = trimPlayer.position / 1000
+        const index = segmentIndexAt(at)
+        const segment = segments[index]
+        const next = segments.slice()
+        next.splice(index, 1,
+                    Object.assign({}, segment, { end: at }),
+                    Object.assign({}, segment, { start: at }))
+        segments = next
+        selectedSegment = index + 1
+    }
+
+    function updateCurrentSegment(changes) {
+        if (!currentSegment)
+            return
+        const next = segments.slice()
+        next[selectedSegment] = Object.assign({}, currentSegment, changes)
+        segments = next
+    }
+
+    function toggleCurrentSegment() {
+        if (canToggleSegment)
+            updateCurrentSegment({ removed: !currentSegment.removed })
+    }
+
+    function setCurrentSpeed(speed) {
+        updateCurrentSegment({ speed: speed, removed: false })
+    }
+
+    function followSegments() {
+        const index = segmentIndexAt(trimPlayer.position / 1000)
+        if (index < 0)
+            return
+        const segment = segments[index]
+        if (segment.removed) {
+            if (exportEstimate.seconds < 0.05)
+                trimPlayer.pause()
+            else
+                seekTo(segment.end * 1000 >= outMs ? inMs : segment.end * 1000)
+            return
+        }
+        if (trimPlayer.playbackRate !== segment.speed)
+            trimPlayer.playbackRate = segment.speed
+    }
 
     function openForSource(path) {
         sourcePath = path
@@ -54,6 +136,8 @@ Window {
         awaitingPreviewFrame = true
         motionBlur = false
         exportFormat = "video"
+        resetSegments(0)
+        trimPlayer.playbackRate = 1
         trimPreview.clear()
         show()
         raise()
@@ -163,8 +247,12 @@ Window {
         onPositionChanged: {
             if (trimWindow.awaitingPreviewFrame || !trimWindow.rangeInitialized)
                 return
-            if (playbackState === MediaPlayer.PlayingState && position >= trimWindow.outMs)
+            if (playbackState !== MediaPlayer.PlayingState)
+                return
+            if (position >= trimWindow.outMs)
                 trimWindow.seekTo(trimWindow.inMs)
+            else
+                trimWindow.followSegments()
         }
         onDurationChanged: function() {
             if (duration > 0 && !trimWindow.rangeInitialized) {
@@ -172,10 +260,47 @@ Window {
                 Qt.callLater(() => {
                     trimRange.first.value = 0
                     trimRange.second.value = seconds
+                    trimWindow.resetSegments(seconds)
                     trimWindow.rangeInitialized = true
                 })
             }
         }
+    }
+
+    Shortcut {
+        sequence: "S"
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.splitAtPlayhead()
+    }
+
+    Shortcut {
+        sequences: [StandardKey.Delete, "Backspace"]
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.toggleCurrentSegment()
+    }
+
+    Shortcut {
+        sequence: "1"
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.setCurrentSpeed(1)
+    }
+
+    Shortcut {
+        sequence: "2"
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.setCurrentSpeed(2)
+    }
+
+    Shortcut {
+        sequence: "4"
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.setCurrentSpeed(4)
+    }
+
+    Shortcut {
+        sequence: "8"
+        enabled: trimWindow.rangeInitialized
+        onActivated: trimWindow.setCurrentSpeed(8)
     }
 
     MediaPlayer {
@@ -487,6 +612,7 @@ Window {
                     Connections {
                         target: trimWindow
                         function onWaveformPeaksChanged() { waveCanvas.requestPaint() }
+                        function onSegmentsChanged() { waveCanvas.requestPaint() }
                     }
                     Connections {
                         target: waveform
@@ -502,9 +628,13 @@ Window {
                         const step = width / peaks.length
                         const barWidth = Math.max(1, step - (step > 3 ? 1 : 0))
                         const middle = height / 2
+                        const seconds = trimPlayer.duration / 1000
+                        const segments = trimWindow.segments
                         for (let i = 0; i < peaks.length; ++i) {
                             const position = (i + 0.5) / peaks.length
+                            const segment = segments[trimWindow.segmentIndexAt(position * seconds)]
                             const inside = position >= selectionStart && position <= selectionEnd
+                                && !(segment && segment.removed)
                             const half = Math.max(0.75, peaks[i] * waveform.gain * middle)
                             ctx.fillStyle = inside ? Theme.focusBlue : "#34343C"
                             ctx.fillRect(i * step, middle - half, barWidth, half * 2)
@@ -666,6 +796,78 @@ Window {
                 }
             }
 
+            Item {
+                id: segmentStrip
+
+                Layout.fillWidth: true
+                Layout.preferredHeight: 26
+                visible: trimWindow.segments.length > 0
+                activeFocusOnTab: true
+                Accessible.role: Accessible.List
+                Accessible.name: "Segments"
+                Accessible.description: "Left and Right pick a segment. S splits at the playhead, "
+                    + "Delete removes or restores, 1, 2, 4 and 8 set the speed."
+
+                readonly property real seconds: Math.max(0.001, trimPlayer.duration / 1000)
+
+                Keys.onLeftPressed: trimWindow.selectSegment(trimWindow.selectedSegment - 1)
+                Keys.onRightPressed: trimWindow.selectSegment(trimWindow.selectedSegment + 1)
+
+                Repeater {
+                    model: trimWindow.segments
+
+                    Rectangle {
+                        id: segmentBlock
+
+                        required property var modelData
+                        required property int index
+                        readonly property bool selected: index === trimWindow.selectedSegment
+                        readonly property bool outside: modelData.end <= trimRange.first.value
+                            || modelData.start >= trimRange.second.value
+
+                        x: scrubBar.trackX + modelData.start / segmentStrip.seconds * scrubBar.trackWidth + 1
+                        width: Math.max(2, (modelData.end - modelData.start) / segmentStrip.seconds
+                                        * scrubBar.trackWidth - 2)
+                        height: segmentStrip.height
+                        radius: 6
+                        opacity: outside ? 0.4 : 1
+                        color: modelData.removed
+                            ? Theme.canvasLift
+                            : selected ? Theme.surfaceTop : Theme.surfaceHi
+                        border.width: 1
+                        border.color: selected
+                            ? (segmentStrip.activeFocus ? Theme.focusBlue : Theme.strokeHi)
+                            : Theme.stroke
+
+                        Behavior on color { ColorAnimation { duration: 120 } }
+                        Behavior on border.color { ColorAnimation { duration: 120 } }
+
+                        Text {
+                            anchors.centerIn: parent
+                            width: parent.width - 6
+                            horizontalAlignment: Text.AlignHCenter
+                            elide: Text.ElideRight
+                            text: segmentBlock.modelData.removed
+                                ? "Cut"
+                                : segmentBlock.modelData.speed > 1 ? segmentBlock.modelData.speed + "x" : ""
+                            color: segmentBlock.modelData.removed ? Theme.inkFaint : Theme.focusInk
+                            font.family: Theme.mono
+                            font.pixelSize: 11
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onPressed: mouse => {
+                                trimWindow.selectedSegment = segmentBlock.index
+                                segmentStrip.forceActiveFocus()
+                                scrubBar.seekAt(segmentBlock.mapToItem(scrubBar, mouse.x, 0).x)
+                            }
+                        }
+                    }
+                }
+            }
+
             RowLayout {
                 Layout.fillWidth: true
 
@@ -677,9 +879,8 @@ Window {
                 }
                 Item { Layout.fillWidth: true }
                 Text {
-                    text: backend.formatDuration(
-                        Math.max(0, Math.floor(trimRange.second.value - trimRange.first.value)))
-                        + " selected"
+                    text: backend.formatDuration(Math.max(0, Math.floor(trimWindow.exportEstimate.seconds)))
+                        + (trimWindow.segmentsEdited ? " after edits" : " selected")
                     color: Theme.ink
                     font.family: Theme.mono
                     font.pixelSize: 11
@@ -690,6 +891,55 @@ Window {
                     color: Theme.inkFaint
                     font.family: Theme.mono
                     font.pixelSize: 11
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: trimWindow.segments.length > 0
+                spacing: 8
+
+                GhostButton {
+                    implicitHeight: 32
+                    glyph: "trim"
+                    text: "Split"
+                    enabled: trimWindow.canSplit
+                    Accessible.name: "Split at the playhead"
+                    Accessible.description: "Shortcut: S"
+                    onClicked: trimWindow.splitAtPlayhead()
+                }
+
+                GhostButton {
+                    implicitHeight: 32
+                    glyph: trimWindow.currentSegment && trimWindow.currentSegment.removed ? "plus" : "trash"
+                    text: trimWindow.currentSegment && trimWindow.currentSegment.removed ? "Restore" : "Remove"
+                    enabled: trimWindow.canToggleSegment
+                    Accessible.name: text + " the selected segment"
+                    Accessible.description: "Shortcut: Delete"
+                    onClicked: trimWindow.toggleCurrentSegment()
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Text {
+                    text: "Speed"
+                    color: Theme.inkDim
+                    font.family: Theme.sans
+                    font.pixelSize: 12
+                }
+
+                Segmented {
+                    Layout.preferredWidth: 200
+                    implicitHeight: 32
+                    options: [
+                        { value: "1", label: "1x" },
+                        { value: "2", label: "2x" },
+                        { value: "4", label: "4x" },
+                        { value: "8", label: "8x" }
+                    ]
+                    current: trimWindow.currentSegment ? String(trimWindow.currentSegment.speed) : "1"
+                    onPicked: value => trimWindow.setCurrentSpeed(Number(value))
+                    Accessible.description: "Speed of the selected segment. Shortcuts: 1, 2, 4, 8"
                 }
             }
 
@@ -1073,7 +1323,7 @@ Window {
                         && trimWindow.loadError.length === 0
                         && !backend.processingTrim
                         && !backend.recording
-                        && trimRange.second.value - trimRange.first.value >= 0.25
+                        && trimWindow.exportEstimate.seconds >= 0.25
                         && trimWindow.exportEstimate.fits
                     text: trimWindow.exportFormat === "gif"
                         ? "Export GIF"
@@ -1087,6 +1337,7 @@ Window {
                             trimWindow.sourcePath,
                             trimRange.first.value,
                             trimRange.second.value,
+                            trimWindow.segments,
                             trimWindow.motionBlur,
                             trimWindow.motionBlurStrength,
                             trimWindow.muteAudio ? 0 : trimWindow.exportVolume,

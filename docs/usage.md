@@ -156,6 +156,19 @@ to the source, or in your recordings folder when the source folder is not
 writable. Progress and completion show in both the main window and the tray,
 and closing the window is safe because the export continues in the tray.
 
+Under the range slider, the segment strip splits the video into parts you can
+cut or speed up. **Split** (or S) splits the segment under the playhead.
+Click a segment, or Tab to the strip and use Left and Right, to select it.
+**Remove** (or Delete) cuts the selected segment from the copy, and pressing it
+again restores it. **Speed** (or 1, 2, 4 and 8) plays the selected segment at
+1x, 2x, 4x or 8x, which suits waiting on builds or page loads. Preview playback
+skips removed segments and plays sped-up ones at their speed. The start and end
+handles still trim the outer range; segments outside it are dimmed and ignored.
+The duration under the slider and the size estimate account for removed and
+sped-up segments. Export joins the kept segments in one FFmpeg pass with the
+audio, motion blur and format choices below applied; sped-up audio keeps its
+pitch.
+
 The **Audio** card lowers the volume of the copy (0 to 100%) or mutes it, which
 drops the audio track entirely. The preview plays at the same volume once you
 press Play, and the waveform scales to match. Files without audio show

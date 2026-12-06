@@ -6,6 +6,7 @@
 
 - Instant replay keeps the last 15 to 120 seconds in memory and saves them on demand from the app, the tray, a global shortcut or `remcorderctl save-replay`. Starting a normal recording stops the replay buffer. Needs a gpu-screen-recorder build with `-ipc`. ([#2](https://github.com/remcostoeten/remcorder/issues/2))
 - Copying a recording puts the file itself on the clipboard, so it pastes into chat apps and file managers. A new setting copies every recording when it is saved, and the Library and tray can copy any recent recording. ([#3](https://github.com/remcostoeten/remcorder/issues/3))
+- The editor splits a video at the playhead and removes or speeds up (2x, 4x, 8x) any segment, with keyboard shortcuts. Exports join the kept segments with the audio, motion blur, GIF and size options applied. ([#6](https://github.com/remcostoeten/remcorder/issues/6))
 - The editor exports GIFs and videos that fit under 10, 25 or 50 MB, and shows the estimated size before exporting. ([#4](https://github.com/remcostoeten/remcorder/issues/4))
 - **Mute** on the saved recording card and in the Library removes the audio track from the recording in place, without re-encoding. ([#8](https://github.com/remcostoeten/remcorder/issues/8))
 - **Recording → Shortcuts** sets up global shortcuts through the desktop portal on KDE Plasma, Hyprland and other desktops that support it.
