@@ -429,7 +429,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.preferredWidth: 92
                 glyph: "speaker"
-                label: "Audio"
+                label: backend.desktopAudioEnabled && backend.applicationAudioMode === "only"
+                    && backend.applicationAudioName.length > 0 ? "App" : "Audio"
                 checked: backend.desktopAudioEnabled
                 hasMenu: true
                 menuOpen: desktopPopover.opened
@@ -720,6 +721,8 @@ ApplicationWindow {
         anchorItem: desktopChip
         width: 288
 
+        onOpened: backend.refreshAudioApplications()
+
         contentItem: ColumnLayout {
             spacing: 9
 
@@ -741,13 +744,72 @@ ApplicationWindow {
                 }
             }
 
+            Segmented {
+                Layout.fillWidth: true
+                implicitHeight: 32
+                enabled: backend.desktopAudioEnabled
+                opacity: enabled ? 1 : 0.4
+                options: [
+                    { value: "all", label: "All apps" },
+                    { value: "only", label: "One app" },
+                    { value: "except", label: "All but one" }
+                ]
+                current: backend.applicationAudioMode
+                onPicked: value => backend.applicationAudioMode = value
+            }
+
             DeviceCombo {
                 Layout.fillWidth: true
+                visible: backend.applicationAudioMode === "all"
                 enabled: backend.desktopAudioEnabled
                 model: backend.outputDevices
                 Component.onCompleted: currentIndex = indexOfValue(backend.outputDevice)
                 onModelChanged: currentIndex = Math.max(0, indexOfValue(backend.outputDevice))
                 onActivated: backend.outputDevice = currentValue
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: backend.applicationAudioMode !== "all"
+                spacing: 7
+
+                DeviceCombo {
+                    id: applicationCombo
+                    Layout.fillWidth: true
+                    enabled: backend.desktopAudioEnabled && backend.audioApplications.length > 0
+                    displayText: backend.applicationAudioName.length > 0
+                        ? currentText
+                        : backend.audioApplications.length > 0 ? "Pick an app" : "No apps playing"
+                    model: backend.audioApplications
+                    Accessible.name: backend.applicationAudioMode === "except"
+                        ? "Application to leave out"
+                        : "Application to record"
+                    Component.onCompleted: currentIndex = indexOfValue(backend.applicationAudioName)
+                    onModelChanged: currentIndex = Math.max(0, indexOfValue(backend.applicationAudioName))
+                    onActivated: backend.applicationAudioName = currentValue
+                }
+
+                GhostButton {
+                    implicitHeight: 36
+                    enabled: !backend.audioApplicationsLoading
+                    text: backend.audioApplicationsLoading ? "Looking" : "Refresh"
+                    Accessible.name: "Refresh the apps playing audio"
+                    onClicked: backend.refreshAudioApplications()
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: backend.applicationAudioMode !== "all"
+                text: backend.applicationAudioName.length === 0
+                    ? "Start playback in the app, then refresh. Until you pick one, all apps are recorded."
+                    : backend.applicationAudioMode === "except"
+                        ? "Records every app except " + backend.applicationAudioName + "."
+                        : "Records only " + backend.applicationAudioName + "."
+                color: Theme.inkFaint
+                font.family: Theme.sans
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
             }
 
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.strokeSoft }

@@ -9,6 +9,7 @@
 - The editor splits a video at the playhead and removes or speeds up (2x, 4x, 8x) any segment, with keyboard shortcuts. Exports join the kept segments with the audio, motion blur, GIF and size options applied. ([#6](https://github.com/remcostoeten/remcorder/issues/6))
 - The editor exports GIFs and videos that fit under 10, 25 or 50 MB, and shows the estimated size before exporting. ([#4](https://github.com/remcostoeten/remcorder/issues/4))
 - **Mute** on the saved recording card and in the Library removes the audio track from the recording in place, without re-encoding. ([#8](https://github.com/remcostoeten/remcorder/issues/8))
+- **Sound → Audio** can record a single app, or every app except one, instead of all desktop audio. It lists the apps playing audio, and the choice is saved for keybound recordings and instant replay. `remcorderctl` takes `-app` and `-app-except`. ([#5](https://github.com/remcostoeten/remcorder/issues/5))
 - **Recording → Shortcuts** sets up global shortcuts through the desktop portal on KDE Plasma, Hyprland and other desktops that support it.
 - Keybound recordings use the capture source, region, audio, quality and keystroke settings chosen in the app.
 - The daemon runs the start countdown, so shortcuts count down too, and pressing the shortcut again cancels it.

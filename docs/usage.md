@@ -104,6 +104,25 @@ The gain slider is not monitor-only: it sets the PipeWire source volume through
 changed again. The monitor stream is only open while the window is visible and
 the microphone is enabled.
 
+## Application audio
+
+**Sound → Audio** records all desktop audio by default. To keep notification
+sounds, music or calls out of a recording, open the Audio menu and pick:
+
+- **One app** records only the app you choose, like a browser or a game.
+- **All but one** records every app except the one you choose, like a chat app.
+
+The list shows the apps playing audio right now. Opening the menu refreshes it,
+and **Refresh** looks again. Start playback first if an app is missing. A saved
+app stays selected when it is quiet, marked **not playing**, and is recorded
+once it plays. The microphone is still added when it is on. Until you pick an
+app, all desktop audio is recorded.
+
+The choice is saved in the daemon profile, so keybound recordings and instant
+replay use it too. It uses gpu-screen-recorder's `app:` and `app-inverse:`
+sources, which need PipeWire. `gpu-screen-recorder --list-application-audio`
+prints the same list.
+
 ## After a recording
 
 When a recording stops, the main window shows a **Recording saved** card with a
@@ -246,8 +265,11 @@ remcorderctl replay-stop              # stop the buffer without saving
 when they get no options of their own. The app saves your choices there whenever
 you change a setting, so a keybound `toggle` records the same capture source,
 region, audio, quality and keystroke setting as the record button. It accepts
-`-capture`, `-region`, `-fps`, `-audio`, `-codec` and `-quality`; `-audio ""`
-turns audio off. The same flags on `start` or `toggle` apply to that one
+`-capture`, `-region`, `-fps`, `-audio`, `-app`, `-app-except`, `-codec` and
+`-quality`; `-audio ""` turns audio off. `-app firefox` records only Firefox and
+`-app-except discord` records every app except Discord. Both add to the
+`-audio` sources given on the same command and replace the audio otherwise, so
+`-audio default_input -app firefox` records Firefox and the microphone. The same flags on `start` or `toggle` apply to that one
 recording. The profile lives in `~/.config/remcorder/profile.json`.
 
 `--delay` counts down before the recording starts, so you can switch windows
@@ -317,8 +339,10 @@ Available daemon options:
 -keystroke-limit 12
 ```
 
-Run `gpu-screen-recorder --list-monitors` and
-`gpu-screen-recorder --list-audio-devices` to discover exact source names.
+Run `gpu-screen-recorder --list-monitors`,
+`gpu-screen-recorder --list-audio-devices` and
+`gpu-screen-recorder --list-application-audio` to discover exact source names.
+`-audio` also takes `app:<name>` and `app-inverse:<name>`, joined with `|`.
 
 ## Keystroke overlay
 

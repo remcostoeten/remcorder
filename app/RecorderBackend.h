@@ -47,6 +47,8 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(QVariantList monitors READ monitors NOTIFY devicesChanged)
     Q_PROPERTY(QVariantList outputDevices READ outputDevices NOTIFY devicesChanged)
     Q_PROPERTY(QVariantList inputDevices READ inputDevices NOTIFY devicesChanged)
+    Q_PROPERTY(QVariantList audioApplications READ audioApplications NOTIFY audioApplicationsChanged)
+    Q_PROPERTY(bool audioApplicationsLoading READ audioApplicationsLoading NOTIFY audioApplicationsChanged)
 
     Q_PROPERTY(QString captureSource READ captureSource WRITE setCaptureSource NOTIFY settingsChanged)
     Q_PROPERTY(QString captureRegion READ captureRegion NOTIFY settingsChanged)
@@ -55,6 +57,8 @@ class RecorderBackend final : public QObject
     Q_PROPERTY(bool microphoneEnabled READ microphoneEnabled WRITE setMicrophoneEnabled NOTIFY settingsChanged)
     Q_PROPERTY(QString outputDevice READ outputDevice WRITE setOutputDevice NOTIFY settingsChanged)
     Q_PROPERTY(QString inputDevice READ inputDevice WRITE setInputDevice NOTIFY settingsChanged)
+    Q_PROPERTY(QString applicationAudioMode READ applicationAudioMode WRITE setApplicationAudioMode NOTIFY settingsChanged)
+    Q_PROPERTY(QString applicationAudioName READ applicationAudioName WRITE setApplicationAudioName NOTIFY settingsChanged)
     Q_PROPERTY(QString qualityPreset READ qualityPreset WRITE setQualityPreset NOTIFY settingsChanged)
     Q_PROPERTY(QString outputDirectory READ outputDirectory WRITE setOutputDirectory NOTIFY settingsChanged)
     Q_PROPERTY(bool captureCursor READ captureCursor WRITE setCaptureCursor NOTIFY settingsChanged)
@@ -119,6 +123,8 @@ public:
     QVariantList monitors() const { return m_monitors; }
     QVariantList outputDevices() const { return m_outputDevices; }
     QVariantList inputDevices() const { return m_inputDevices; }
+    QVariantList audioApplications() const;
+    bool audioApplicationsLoading() const { return m_audioApplicationsProcess != nullptr; }
 
     QString captureSource() const { return m_captureSource; }
     QString captureRegion() const { return m_captureRegion; }
@@ -127,6 +133,8 @@ public:
     bool microphoneEnabled() const { return m_microphoneEnabled; }
     QString outputDevice() const { return m_outputDevice; }
     QString inputDevice() const { return m_inputDevice; }
+    QString applicationAudioMode() const { return m_applicationAudioMode; }
+    QString applicationAudioName() const { return m_applicationAudioName; }
     QString qualityPreset() const { return m_qualityPreset; }
     QString outputDirectory() const { return m_outputDirectory; }
     bool captureCursor() const { return m_captureCursor; }
@@ -189,6 +197,8 @@ public:
     void setMicrophoneEnabled(bool value);
     void setOutputDevice(const QString &value);
     void setInputDevice(const QString &value);
+    void setApplicationAudioMode(const QString &value);
+    void setApplicationAudioName(const QString &value);
     void setQualityPreset(const QString &value);
     void setOutputDirectory(const QString &value);
     void setCaptureCursor(bool value);
@@ -212,6 +222,7 @@ public:
     Q_INVOKABLE void setReplayArmed(bool armed);
     Q_INVOKABLE void saveReplay();
     Q_INVOKABLE void refreshDevices();
+    Q_INVOKABLE void refreshAudioApplications();
     Q_INVOKABLE void startService();
     Q_INVOKABLE void setUpShortcuts();
     Q_INVOKABLE void turnOffShortcuts();
@@ -269,6 +280,7 @@ signals:
     void renameFinished(const QString &error);
     void serviceAvailableChanged();
     void devicesChanged();
+    void audioApplicationsChanged();
     void settingsChanged();
     void shortcutsChanged();
     void startAtLoginChanged();
@@ -386,6 +398,8 @@ private:
     QVariantList m_monitors;
     QVariantList m_outputDevices;
     QVariantList m_inputDevices;
+    QStringList m_audioApplications;
+    QProcess *m_audioApplicationsProcess = nullptr;
 
     QString m_captureSource = QStringLiteral("screen");
     QString m_captureRegion;
@@ -393,6 +407,8 @@ private:
     bool m_microphoneEnabled = false;
     QString m_outputDevice = QStringLiteral("default_output");
     QString m_inputDevice = QStringLiteral("default_input");
+    QString m_applicationAudioMode = QStringLiteral("all");
+    QString m_applicationAudioName;
     QString m_qualityPreset = QStringLiteral("balanced");
     QString m_outputDirectory;
     bool m_captureCursor = true;

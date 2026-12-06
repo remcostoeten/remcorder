@@ -33,6 +33,8 @@ func main() {
 	region := flag.String("region", "", "region as WxH+X+Y when -capture is region")
 	fps := flag.Int("fps", 0, "maximum frame rate")
 	audio := flag.String("audio", "", "audio sources joined by |; an empty value records no audio")
+	application := flag.String("app", "", "record only this application's audio, added to the -audio sources")
+	applicationExcept := flag.String("app-except", "", "record every application except this one, added to the -audio sources")
 	codec := flag.String("codec", "", "video codec")
 	quality := flag.String("quality", "", "recording quality")
 	replaySeconds := flag.Int("replay-seconds", 0, "seconds instant replay keeps, for configure or replay-start")
@@ -68,6 +70,8 @@ func main() {
 
 	var options recorder.StartOptions
 	replaySecondsSet := false
+	applicationSet := false
+	applicationExceptSet := false
 	flag.Visit(func(set *flag.Flag) {
 		switch set.Name {
 		case "capture":
@@ -78,6 +82,10 @@ func main() {
 			options.FPS = *fps
 		case "audio":
 			options.Audio = audio
+		case "app":
+			applicationSet = true
+		case "app-except":
+			applicationExceptSet = true
 		case "codec":
 			options.Codec = *codec
 		case "quality":
@@ -90,6 +98,20 @@ func main() {
 			options.ReplaySeconds = *replaySeconds
 		}
 	})
+	if applicationSet && applicationExceptSet {
+		exitError(errors.New("use -app or -app-except, not both"))
+	}
+	if applicationSet || applicationExceptSet {
+		name := *application
+		if applicationExceptSet {
+			name = *applicationExcept
+		}
+		if strings.TrimSpace(name) == "" {
+			exitError(errors.New("-app and -app-except need an application name"))
+		}
+		sources := recorder.ApplicationAudio(*audio, name, applicationExceptSet)
+		options.Audio = &sources
+	}
 	if replaySecondsSet && action != control.ActionConfigure && action != control.ActionReplayStart {
 		exitError(fmt.Errorf("-replay-seconds only applies to configure and replay-start, not %s", action))
 	}

@@ -413,3 +413,26 @@ func waitForFile(t *testing.T, path string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestReplayRecordsTheProfileApplicationAudio(t *testing.T) {
+	engine, tempDirectory := replayRecorder(t)
+	application := "default_input|app-inverse:discord"
+	if _, _, err := engine.Configure(StartOptions{Audio: &application}); err != nil {
+		t.Fatalf("Configure() error = %v", err)
+	}
+	if _, err := engine.StartReplay(StartOptions{}); err != nil {
+		t.Fatalf("StartReplay() error = %v", err)
+	}
+	argumentsPath := filepath.Join(tempDirectory, "arguments-replay")
+	waitForFile(t, argumentsPath)
+	if _, err := engine.StopReplay(context.Background()); err != nil {
+		t.Fatalf("StopReplay() error = %v", err)
+	}
+	arguments, err := os.ReadFile(argumentsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(arguments), "-a\n"+application+"\n") {
+		t.Fatalf("replay arguments = %q, want -a %q", arguments, application)
+	}
+}

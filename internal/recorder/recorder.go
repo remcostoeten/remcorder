@@ -20,6 +20,11 @@ const (
 	CapturePortal = "portal"
 )
 
+const (
+	ApplicationAudioPrefix       = "app:"
+	ApplicationAudioExceptPrefix = "app-inverse:"
+)
+
 const firstFramePollInterval = 100 * time.Millisecond
 
 var regionPattern = regexp.MustCompile(`^\d+x\d+\+-?\d+\+-?\d+$`)
@@ -332,8 +337,8 @@ func captureArguments(config Config) []string {
 			"-restore-portal-session", yesNo(config.RestorePortalSession),
 			"-portal-session-token-filepath", portalTokenPath())
 	}
-	if strings.TrimSpace(config.Audio) != "" {
-		args = append(args, "-a", config.Audio)
+	if sources := audioSources(config.Audio); len(sources) > 0 {
+		args = append(args, "-a", strings.Join(sources, "|"))
 		if containerFor(config.Codec) == "webm" {
 			args = append(args, "-ac", "opus")
 		}
@@ -363,6 +368,9 @@ func validateConfig(config Config) error {
 	if strings.TrimSpace(config.Quality) == "" {
 		return errors.New("quality must not be empty")
 	}
+	if err := validateAudio(config.Audio); err != nil {
+		return err
+	}
 	if config.Capture == CaptureRegion {
 		region := strings.TrimSpace(config.Region)
 		if region == "" {
@@ -371,6 +379,43 @@ func validateConfig(config Config) error {
 		if !regionPattern.MatchString(region) {
 			return fmt.Errorf("region must look like WxH+X+Y, got %q", region)
 		}
+	}
+	return nil
+}
+
+func ApplicationAudio(audio, application string, except bool) string {
+	prefix := ApplicationAudioPrefix
+	if except {
+		prefix = ApplicationAudioExceptPrefix
+	}
+	return strings.Join(append(audioSources(audio), prefix+strings.TrimSpace(application)), "|")
+}
+
+func audioSources(audio string) []string {
+	var sources []string
+	for _, source := range strings.Split(audio, "|") {
+		if source = strings.TrimSpace(source); source != "" {
+			sources = append(sources, source)
+		}
+	}
+	return sources
+}
+
+func validateAudio(audio string) error {
+	usedPrefixes := map[string]bool{}
+	for _, source := range audioSources(audio) {
+		for _, prefix := range []string{ApplicationAudioPrefix, ApplicationAudioExceptPrefix} {
+			if !strings.HasPrefix(source, prefix) {
+				continue
+			}
+			if strings.TrimSpace(strings.TrimPrefix(source, prefix)) == "" {
+				return fmt.Errorf("audio source %q needs an application name", source)
+			}
+			usedPrefixes[prefix] = true
+		}
+	}
+	if usedPrefixes[ApplicationAudioPrefix] && usedPrefixes[ApplicationAudioExceptPrefix] {
+		return fmt.Errorf("audio %q mixes %s and %s sources, which gpu-screen-recorder rejects", audio, ApplicationAudioPrefix, ApplicationAudioExceptPrefix)
 	}
 	return nil
 }
